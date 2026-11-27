@@ -447,6 +447,56 @@ describe('【Strategy】拓扑 DSL 装配引擎 (topology-engine)', () => {
       assert.deepEqual(evaluatedGroups[0].proxies, ['日本节点', 'DIRECT']);
       assert.deepEqual(evaluatedGroups[1].proxies, ['中国分流', 'DIRECT']);
     });
+
+    it('成员增量注入：在自有 proxies 基础上头部/尾部追加并去重', () => {
+      const { evaluatedGroups } = evaluateCustomTopology({
+        groups: [{
+          name: '我的 ChatGPT',
+          proxies: ['自动选择', 'DIRECT'],
+          prepend: ['我的专线'],
+          append: ['DIRECT', '我的专线']
+        }]
+      });
+
+      assert.deepEqual(evaluatedGroups[0].proxies, ['我的专线', '自动选择', 'DIRECT']);
+    });
+
+    it('仅写增量时沿用同名既有组成员（不重抄模板）', () => {
+      const { evaluatedGroups } = evaluateCustomTopology({
+        groups: [{ name: '香港节点', prepend: ['我的专线'], append: ['DIRECT'] }],
+        existingGroups: [{ name: '香港节点', type: 'url-test', proxies: ['HK 01', '自动选择'] }]
+      });
+
+      assert.deepEqual(evaluatedGroups[0].proxies, ['我的专线', 'HK 01', '自动选择', 'DIRECT']);
+      // 未显式声明 type 时继续继承既有组类型
+      assert.equal(evaluatedGroups[0].type, 'url-test');
+    });
+
+    it('增量字段与 proxies 共用宏求值口径', () => {
+      const { evaluatedGroups } = evaluateCustomTopology({
+        groups: [{ name: 'AI 组', proxies: ['DIRECT'], prepend: ['@defaultProxy'] }],
+        userConfig: { defaultProxyMode: 'auto' }
+      });
+
+      assert.deepEqual(evaluatedGroups[0].proxies, ['自动选择', 'DIRECT']);
+    });
+
+    it('成员增量参与环路检测', () => {
+      assert.throws(
+        () => evaluateCustomTopology({
+          groups: [{ name: 'A', proxies: ['DIRECT'], append: ['B'] }],
+          existingGroups: [{ name: 'B', type: 'select', proxies: ['A'] }]
+        }),
+        /循环依赖/
+      );
+    });
+
+    it('增量字段中的未知宏在求值期 fail-closed', () => {
+      assert.throws(
+        () => evaluateCustomTopology({ groups: [{ name: 'A', append: ['@nope'] }] }),
+        /未知宏「@nope」/
+      );
+    });
   });
 
   describe('5. 拓扑与展示层集成 (全链路防剪枝与 Emoji 渲染)', () => {
@@ -493,6 +543,34 @@ describe('【Strategy】拓扑 DSL 装配引擎 (topology-engine)', () => {
       const rules = result.rules;
       assert.ok(rules.some(r => r === 'DOMAIN-SUFFIX,openai.com,🤖 ChatGPT'));
       assert.ok(rules.some(r => r === 'IP-CIDR,192.168.0.0/16,🤖 ChatGPT,no-resolve'));
+    });
+
+    it('仅写 prepend 增量覆写内置 ChatGPT 组：基础模板成员保留且增量置于头部', () => {
+      const sourceSkeleton = {
+        proxies: [
+          { name: 'US 01', type: 'ss', server: 'us.example.com', port: 8388, cipher: 'aes-128-gcm', password: 'pass' }
+        ]
+      };
+
+      const userConfig = {
+        groups: [
+          { name: 'ChatGPT', prepend: ['我的专线'] },
+          { name: '我的专线', proxies: ['美国节点'] }
+        ],
+        routing: [
+          { preset: 'subscription' },
+          { rule: 'DOMAIN-SUFFIX,openai.com', to: 'ChatGPT' },
+          { preset: 'final' }
+        ]
+      };
+
+      const result = runStrategyPipeline(sourceSkeleton, userConfig);
+      const chatgpt = result['proxy-groups'].find(g => g.name.includes('ChatGPT'));
+      assert.ok(chatgpt, 'ChatGPT 策略组不应该被剪枝淘汰');
+      assert.equal(chatgpt.proxies[0], '我的专线');
+      // @defaultProxy 等内置模板成员未重抄即保留（证明走的是增量而非整份覆写）
+      assert.ok(chatgpt.proxies.some(p => p.includes('自动选择')));
+      assert.ok(chatgpt.proxies.includes('DIRECT'));
     });
   });
 

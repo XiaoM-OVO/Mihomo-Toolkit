@@ -801,8 +801,9 @@ function buildProxyTopology({
 
   // 声明式自定义策略组装配 (groups DSL 引擎)
   if (Array.isArray(userConfig.groups) && userConfig.groups.length > 0) {
+    const activeDecls = filterGroupsByDirection(userConfig.groups, direction);
     const { evaluatedGroups } = evaluateCustomTopology({
-      groups: filterGroupsByDirection(userConfig.groups, direction),
+      groups: activeDecls,
       existingGroups: finalGroups,
       classifiedNodes,
       buckets,
@@ -817,17 +818,23 @@ function buildProxyTopology({
       logger
     });
     if (trace) {
-      for (const group of evaluatedGroups) {
+      evaluatedGroups.forEach((group, index) => {
         const members = Array.isArray(group.proxies) ? group.proxies.length : 0;
+        const decl = activeDecls[index] || {};
+        const prependCount = Array.isArray(decl.prepend) ? decl.prepend.length : 0;
+        const appendCount = Array.isArray(decl.append) ? decl.append.length : 0;
+        const injection = (prependCount > 0 || appendCount > 0)
+          ? `；成员增量：头部 ${prependCount} 项 / 尾部 ${appendCount} 项`
+          : '';
         trace.add({
           kind: 'group',
           id: group.name,
           status: members > 0 ? 'active' : 'empty',
           code: members > 0 ? 'declared' : 'no-members',
           members,
-          detail: members > 0 ? 'groups 显式声明' : 'groups 显式声明，但当前配方未匹配到任何成员'
+          detail: (members > 0 ? 'groups 显式声明' : 'groups 显式声明，但当前配方未匹配到任何成员') + injection
         });
-      }
+      });
     }
     for (const eg of evaluatedGroups) {
       const idx = finalGroups.findIndex(g => stripGroupDecoration(g.name).toLowerCase() === stripGroupDecoration(eg.name).toLowerCase());

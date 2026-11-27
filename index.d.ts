@@ -101,6 +101,10 @@ export interface GroupDeclaration {
   exclude?: CustomGroupRecipe | CustomGroupRecipe[];
   /** 显式声明的成员节点或策略组引用 (支持宏: @matchedNodes, @residential, @allStandard, @defaultProxy) */
   proxies?: string[];
+  /** 成员头部增量：在基础成员之前插入 (与 proxies 共用宏与组名归一化) */
+  prepend?: string[];
+  /** 成员尾部增量：在基础成员之后追加 (与 proxies 共用宏与组名归一化) */
+  append?: string[];
   /** `@preferredRegions` 宏展开用的地区 id 列表 (如 ['us', 'jp', 'tw']) */
   preferredRegions?: string[];
 }
@@ -110,7 +114,7 @@ export interface GroupDeclaration {
  * 两者字段完全同构——`ref` 条目的其余字段会覆写被引用声明的同名字段。
  */
 export type GroupDeclarationEntry = (
-  | { ref: string }
+  | ({ ref: string } & Partial<GroupDeclaration>)
   | GroupDeclaration
 ) & { disabled?: boolean };
 

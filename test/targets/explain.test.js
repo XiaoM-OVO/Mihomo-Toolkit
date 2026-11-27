@@ -111,6 +111,38 @@ describe('CLI --explain 激活摘要', () => {
     }
   });
 
+  it('成员增量：--explain 的组记录在 detail 中标注 prepend / append', () => {
+    const tmpDir = makeTmpDir();
+    try {
+      const cfgPath = path.join(tmpDir, 'config.yaml');
+      fs.writeFileSync(cfgPath, yaml.stringify({
+        subscriptions: [
+          { name: 'HK-01', type: 'ss', server: '198.51.100.1', port: 443, cipher: 'aes-256-gcm', password: 'p' }
+        ],
+        groups: [
+          { name: '增量组', proxies: ['香港节点'], prepend: ['香港节点'], append: ['DIRECT'] }
+        ],
+        routing: [
+          { rule: 'DOMAIN-SUFFIX,example.com', to: '增量组' },
+          { preset: 'final' }
+        ]
+      }));
+
+      const res = runCli(['--explain', '--json', '-c', cfgPath]);
+      assert.equal(res.status, 0, `退出码应为 0，stderr=${res.stderr}`);
+      const { records } = JSON.parse(res.stdout);
+      const groupRecord = findRecord(records, r => r.kind === 'group' && r.id === '增量组');
+      assert.ok(groupRecord, '应记录增量组的激活状态');
+      assert.equal(groupRecord.status, 'active');
+      assert.ok(
+        groupRecord.detail.includes('成员增量：头部 1 项 / 尾部 1 项'),
+        `detail 未标注增量：${groupRecord.detail}`
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('--explain 人类可读摘要：分组呈现，且与 logLevel 解耦（--silent 下仍输出）', () => {
     const tmpDir = makeTmpDir();
     try {

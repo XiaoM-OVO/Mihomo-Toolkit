@@ -132,6 +132,21 @@ describe('【Config】池引用装载期 fail-closed（groups / routing 同一�
     );
   });
 
+  it('groups[].prepend / append 的未知池与 proxies 同一口径', () => {
+    assert.throws(
+      () => resolveConfig({
+        groups: [{ name: '增量组', prepend: ['@pool:幽灵池'] }]
+      }),
+      /groups\[0\]\.prepend\[0\]: 节点池「幽灵池」未声明/
+    );
+    assert.throws(
+      () => resolveConfig({
+        groups: [{ name: '增量组', append: ['@pool:幽灵池'] }]
+      }),
+      /groups\[0\]\.append\[0\]: 节点池「幽灵池」未声明/
+    );
+  });
+
   it('routing[].to 的未知池同样在装载期报错', () => {
     assert.throws(
       () => resolveConfig({

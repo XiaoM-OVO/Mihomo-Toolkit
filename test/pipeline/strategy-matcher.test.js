@@ -502,6 +502,34 @@ describe('【Strategy】拓扑 DSL 节点谓词匹配器 (strategy-matcher)', ()
       );
     });
 
+    it('prepend / append 成员增量字段校验', () => {
+      assert.throws(
+        () => validateGroups([{ name: '测试组', prepend: 'DIRECT' }]),
+        /\.prepend: 期望 string\[\] 数组/
+      );
+      assert.throws(
+        () => validateGroups([{ name: '测试组', append: [] }]),
+        /\.append: 数组不能为空/
+      );
+      assert.throws(
+        () => validateGroups([{ name: '测试组', append: ['DIRECT', ''] }]),
+        /\.append\[1\]: 期望非空 string/
+      );
+      assert.throws(
+        () => validateGroups([{ name: '测试组', prepend: ['@nope'] }]),
+        /\.prepend\[0\]：未知宏「@nope」/
+      );
+      // @pool: 动态宏与已知宏放行
+      assert.doesNotThrow(() => validateGroups([
+        {
+          name: '测试组',
+          proxies: ['DIRECT'],
+          prepend: ['@residentialGroup'],
+          append: ['@defaultProxy', 'DIRECT']
+        }
+      ]));
+    });
+
     it('完整合法声明通过校验 (含 hidden / filter / exclude-filter)', () => {
       assert.doesNotThrow(() => validateGroups([
         {

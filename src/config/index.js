@@ -206,8 +206,11 @@ function validatePoolReferences(config) {
   };
 
   (Array.isArray(config.groups) ? config.groups : []).forEach((group, gIdx) => {
-    if (!group || !Array.isArray(group.proxies)) return;
-    group.proxies.forEach((item, pIdx) => check(item, `groups[${gIdx}].proxies[${pIdx}]`));
+    if (!group) return;
+    for (const field of ['proxies', 'prepend', 'append']) {
+      if (!Array.isArray(group[field])) continue;
+      group[field].forEach((item, pIdx) => check(item, `groups[${gIdx}].${field}[${pIdx}]`));
+    }
   });
 
   (Array.isArray(config.routing) ? config.routing : []).forEach((entry, idx) => {

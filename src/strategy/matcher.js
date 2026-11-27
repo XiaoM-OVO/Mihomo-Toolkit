@@ -18,7 +18,7 @@ const SUPPORTED_GROUP_TYPES = new Set(['select', 'url-test', 'fallback', 'load-b
 const ALLOWED_GROUP_KEYS = new Set([
   'name', 'type', 'url', 'interval', 'tolerance', 'lazy', 'strategy',
   'icon', 'emoji', 'hidden', 'filter', 'exclude-filter',
-  'match', 'exclude', 'proxies', 'preferredRegions', 'direction'
+  'match', 'exclude', 'proxies', 'prepend', 'append', 'preferredRegions', 'direction'
 ]);
 
 /**
@@ -576,6 +576,41 @@ function validateRecipe(recipe, path) {
 }
 
 /**
+ * 校验策略组成员令牌列表（proxies / prepend / append 共用同一口径）
+ *
+ * 三处字段最终都会进入同一个宏求值器，因此类型、非空、宏登记规则必须完全一致，
+ * 不允许某个字段放宽校验后再在装配期静默丢成员。
+ *
+ * @param {Array} val 待校验列表
+ * @param {string} pathPrefix 错误路径前缀（如 `[groups] 策略组「X」`）
+ * @param {string} field 字段名
+ * @param {boolean} [allowEmpty=false] 是否允许空数组
+ */
+function validateMemberTokenList(val, pathPrefix, field, allowEmpty = false) {
+  if (!Array.isArray(val)) {
+    throw new TypeError(`${pathPrefix}.${field}: 期望 string[] 数组`);
+  }
+  if (val.length === 0) {
+    if (allowEmpty) return;
+    throw new Error(`${pathPrefix}.${field}: 数组不能为空`);
+  }
+  val.forEach((item, idx) => {
+    if (typeof item !== 'string' || !item.trim()) {
+      throw new TypeError(`${pathPrefix}.${field}[${idx}]: 期望非空 string`);
+    }
+    const token = item.trim();
+    // @pool:<池名> 动态宏在运行期按池成员展开；池名存在性已在装载期校验
+    if (token.toLowerCase().startsWith('@pool:')) return;
+    if (token.startsWith('@') && !isKnownMacro(token)) {
+      throw new Error(
+        `${pathPrefix}.${field}[${idx}]：未知宏「${token}」，` +
+        `可用宏：${formatMacroHints()}（完整别名与含义见 CONFIGURATION.md）`
+      );
+    }
+  });
+}
+
+/**
  * 校验 groups 列表中所有 match 与 exclude 配方
  * @param {Array<object>} groups 声明式自定义策略组定义列表
  */
@@ -612,25 +647,14 @@ function validateGroups(groups) {
       }
     }
 
-    // 4. proxies 必须为 string[]，且其中出现的 `@` 宏必须是已登记宏（配置期 fail-closed）
+    // 4. proxies / prepend / append 必须为 string[]，且其中出现的 `@` 宏必须是已登记宏（配置期 fail-closed）
+    const memberPath = `[groups] 策略组 ${groupName}`;
     if (group.proxies !== undefined && group.proxies !== null) {
-      if (!Array.isArray(group.proxies)) {
-        throw new TypeError(`[groups] 策略组 ${groupName}.proxies: 期望 string[] 数组`);
-      }
-      group.proxies.forEach((item, pIdx) => {
-        if (typeof item !== 'string' || !item.trim()) {
-          throw new TypeError(`[groups] 策略组 ${groupName}.proxies[${pIdx}]: 期望非空 string`);
-        }
-        const token = item.trim();
-        // @pool:<池名> 动态宏在运行期按池成员展开；池名存在性已在装载期校验
-        if (token.toLowerCase().startsWith('@pool:')) return;
-        if (token.startsWith('@') && !isKnownMacro(token)) {
-          throw new Error(
-            `[groups] 策略组 ${groupName}.proxies[${pIdx}]：未知宏「${token}」，` +
-            `可用宏：${formatMacroHints()}（完整别名与含义见 CONFIGURATION.md）`
-          );
-        }
-      });
+      validateMemberTokenList(group.proxies, memberPath, 'proxies', true);
+    }
+    for (const field of ['prepend', 'append']) {
+      if (group[field] === undefined || group[field] === null) continue;
+      validateMemberTokenList(group[field], memberPath, field);
     }
 
     // 3.2 preferredRegions 必须为非空字符串数组（供 `@preferredRegions` 宏展开）

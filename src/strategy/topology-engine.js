@@ -302,7 +302,7 @@ function evaluateGroupDefinition(groupDef, context = {}) {
   (activeRegionGroups || []).forEach(registerKnownGroup);
 
   // 4. 组装并去重 proxies
-  const proxies = resolveGroupProxies({
+  let proxies = resolveGroupProxies({
     declaredProxies: groupDef.proxies,
     matchedNodeNames,
     macroContext,
@@ -310,6 +310,37 @@ function evaluateGroupDefinition(groupDef, context = {}) {
     physicalNodeNames,
     logger: context.logger || null
   });
+
+  // 4.1 成员增量注入 (prepend / append)
+  //     基础成员 = 声明自带的成员来源（proxies / match / exclude）解析结果；
+  //     若声明自身不提供成员来源，则沿用同名既有组（内置组或清单中此前已求值的同名组）的成员，
+  //     从而支持「只写增量、不重抄模板」的嵌套写法。
+  const prependTokens = Array.isArray(groupDef.prepend) ? groupDef.prepend : [];
+  const appendTokens = Array.isArray(groupDef.append) ? groupDef.append : [];
+  if (prependTokens.length > 0 || appendTokens.length > 0) {
+    const ownsMembers = (
+      (Array.isArray(groupDef.proxies) && groupDef.proxies.length > 0) ||
+      Boolean(groupDef.match) || Boolean(groupDef.exclude)
+    );
+    const baseGroup = existingGroup || context.resolvedGroupMap?.get(cleanName.toLowerCase());
+    if (!ownsMembers && baseGroup && Array.isArray(baseGroup.proxies)) {
+      proxies = [...baseGroup.proxies];
+    }
+    const resolveIncrement = (tokens) => resolveGroupProxies({
+      declaredProxies: tokens,
+      matchedNodeNames,
+      macroContext,
+      knownGroups,
+      physicalNodeNames,
+      logger: context.logger || null
+    });
+    if (prependTokens.length > 0) {
+      proxies = dedupe([...resolveIncrement(prependTokens), ...proxies]);
+    }
+    if (appendTokens.length > 0) {
+      proxies = dedupe([...proxies, ...resolveIncrement(appendTokens)]);
+    }
+  }
 
   // 5. 组装基础 proxy-group 对象 (零字段丢失)
   const result = {
@@ -386,10 +417,15 @@ function evaluateCustomTopology({
   }
 
   const existingGroupMap = new Map();
+  // 已求值组注册表：既包含既有骨架组，也随循环累积本批次先前求值的组，
+  // 供「只写 prepend/append、不写成员来源」的条目解析基础成员。
+  const resolvedGroupMap = new Map();
   for (const g of existingGroups) {
     if (!g || !g.name) continue;
     existingGroupMap.set(g.name.toLowerCase(), g);
     existingGroupMap.set(stripGroupDecoration(g.name).toLowerCase(), g);
+    resolvedGroupMap.set(g.name.toLowerCase(), g);
+    resolvedGroupMap.set(stripGroupDecoration(g.name).toLowerCase(), g);
   }
 
   const context = {
@@ -404,6 +440,7 @@ function evaluateCustomTopology({
     nonCnRegions,
     existingGroups,
     existingGroupMap,
+    resolvedGroupMap,
     poolMembers,
     groups,
     logger
@@ -416,6 +453,8 @@ function evaluateCustomTopology({
     const group = evaluateGroupDefinition(def, context);
     if (group) {
       evaluatedGroups.push(group);
+      resolvedGroupMap.set(group.name.toLowerCase(), group);
+      resolvedGroupMap.set(stripGroupDecoration(group.name).toLowerCase(), group);
     }
   }
 
