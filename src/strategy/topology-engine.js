@@ -395,7 +395,12 @@ function evaluateGroupDefinition(groupDef, context = {}) {
  * @param {object} [params.buckets={}] 现有分发桶
  * @param {object} [params.userConfig={}] 用户配置对象
  * @param {object} [params.logger=null] 日志记录器
- * @returns {{ evaluatedGroups: Array<object>, cycles: Array<Array<string>> }}
+ * @returns {{
+ *   evaluated: Array<{ decl: object, group: object }>,
+ *   evaluatedGroups: Array<object>,
+ *   cycles: Array<Array<string>>
+ * }} `evaluated` 保留「声明 → 求值结果」的一一对应（跳过的非法声明不占位），
+ *    `evaluatedGroups` 为同一批结果的组对象视图，供只关心成员的调用方使用。
  */
 function evaluateCustomTopology({
   groups = [],
@@ -413,7 +418,7 @@ function evaluateCustomTopology({
   logger = null
 } = {}) {
   if (!Array.isArray(groups) || groups.length === 0) {
-    return { evaluatedGroups: [], cycles: [] };
+    return { evaluated: [], evaluatedGroups: [], cycles: [] };
   }
 
   const existingGroupMap = new Map();
@@ -446,17 +451,20 @@ function evaluateCustomTopology({
     logger
   };
 
-  const evaluatedGroups = [];
+  // 「声明 → 求值结果」成对保留：非法声明会被跳过，若调用方按下标自行配对必然错位
+  const evaluated = [];
 
   for (const def of groups) {
     // 组声明已在装载期通过 schema 校验，构建异常直接上抛（不再 warn + skip 软失败）
     const group = evaluateGroupDefinition(def, context);
     if (group) {
-      evaluatedGroups.push(group);
+      evaluated.push({ decl: def, group });
       resolvedGroupMap.set(group.name.toLowerCase(), group);
       resolvedGroupMap.set(stripGroupDecoration(group.name).toLowerCase(), group);
     }
   }
+
+  const evaluatedGroups = evaluated.map(entry => entry.group);
 
   // 环路检测 (包含已存在策略组与新增策略组的全景图)
   const combinedAll = [...existingGroups, ...evaluatedGroups];
@@ -471,6 +479,7 @@ function evaluateCustomTopology({
 
 
   return {
+    evaluated,
     evaluatedGroups,
     cycles
   };

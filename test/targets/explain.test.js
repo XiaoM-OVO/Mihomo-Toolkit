@@ -135,7 +135,7 @@ describe('CLI --explain 激活摘要', () => {
       assert.ok(groupRecord, '应记录增量组的激活状态');
       assert.equal(groupRecord.status, 'active');
       assert.ok(
-        groupRecord.detail.includes('成员增量：头部 1 项 / 尾部 1 项'),
+        groupRecord.detail.includes('成员增量：头部声明 1 项 / 尾部声明 1 项'),
         `detail 未标注增量：${groupRecord.detail}`
       );
     } finally {

@@ -407,6 +407,21 @@ describe('【Strategy】拓扑 DSL 装配引擎 (topology-engine)', () => {
       assert.equal(evaluatedGroups[0].name, '正常组');
     });
 
+    it('求值记录与声明一一对应：跳过非法声明后仍能定位各自声明', () => {
+      const groups = [
+        null,
+        { name: '有增量', proxies: ['DIRECT'], append: ['DIRECT'] },
+        { name: '无增量', proxies: ['DIRECT'] }
+      ];
+
+      const { evaluated } = evaluateCustomTopology({ groups });
+      assert.equal(evaluated.length, 2);
+      assert.equal(evaluated[0].decl, groups[1]);
+      assert.equal(evaluated[0].group.name, '有增量');
+      assert.equal(evaluated[1].decl, groups[2]);
+      assert.equal(evaluated[1].group.name, '无增量');
+    });
+
     it('策略组引用大小写不敏感 (chatgpt 命中 ChatGPT)', () => {
       const { evaluatedGroups } = evaluateCustomTopology({
         groups: [
