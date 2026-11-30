@@ -1,7 +1,7 @@
 // =========================================================================
 //  📦 Mihomo-Toolkit | 通用动态策略组脚本 | ALL-IN-ONE | MIT 许可证
 // ------------------------------------------------------------------------
-// 🏷️ 版本: v3.7.0
+// 🏷️ 版本: v3.8.0
 // 👤 作者: XiaoM-OVO
 // 📝 描述: 专为 Mihomo 内核客户端设计的简易动态路由策略组脚本。
 // 🛠️ 功能: 动态清洗 / 智能分流 / 自动容错 / 多场景适配 / 动态图标组装
@@ -78,6 +78,8 @@ const DEFAULT_CONFIG = {
   minorNodeThreshold: 3,       // 📊 小众地区建组阈值：节点数 >= 此值则独立建组，否则折叠至大区组
   regionGroupType: "url-test", // ⚙️ 地区组行为: "url-test", "select", "fallback"
   enableRegionHashLB: false,   // ⚖️ 地区散列: 在达到阈值的地区组增加哈希负载均衡策略组
+  enableRegionRoundRobin: false, // 🔄 地区轮询: 为低倍率节点 >= 2 的地区增加轮询负载均衡派生组，并插入下载策略
+  enableRegionResidential: false, // 🏠 地区家宽: 按地区派生「🏠 家宽 (XX)」组并插入家宽优选头部（需 enableResidential）
   hideGarbageGroup: false,     // 🗑️ 隐藏垃圾桶：无论是否有未知识别节点，强制不在面板显示
   groupIconMode: "emoji",      // 🎨 策略组图标: "emoji"(仅保留Emoji), "icon"(仅在线图标), "both"(同时保留)
   iconRepoOrz: "https://fastly.jsdelivr.net/gh/Orz-3/mini@master/Color/",
@@ -1386,11 +1388,43 @@ function main(config, extConfig) {
 
   // 家宽
   if (USER_CONFIG.enableResidential) {
-    finalGroups.push({ name: "🏠 家宽优选", type: "fallback", url: testURL, interval: testInterval, proxies: BUCKETS.residential });
+    // 🏠 地区家宽派生（enableRegionResidential）：按键派生「🏠 家宽 (XX)」组并插入家宽优选头部
+    const resiProxies = [...BUCKETS.residential];
+    if (USER_CONFIG.enableRegionResidential && BUCKETS.resiRegionMap) {
+      // 门槛守卫：仅一个地区时不派生（外层与派生组成员集相同，平铺即可）；单节点地区不派生
+      const populatedKeys = Object.keys(BUCKETS.resiRegionMap).filter(k => Array.isArray(BUCKETS.resiRegionMap[k]) && BUCKETS.resiRegionMap[k].length > 0);
+      if (populatedKeys.length >= 2) {
+        const derivedResiNames = [];
+        populatedKeys.forEach(key => {
+          const nodes = BUCKETS.resiRegionMap[key];
+          if (nodes.length < 2) return;
+          const resiRegionName = `🏠 家宽 (${String(key).toUpperCase()})`;
+          derivedResiNames.push(resiRegionName);
+          finalGroups.push({ name: resiRegionName, type: "fallback", url: testURL, interval: testInterval, lazy: true, proxies: dedupe(nodes), hidden: true });
+        });
+        if (derivedResiNames.length > 0) resiProxies.unshift(...derivedResiNames);
+      }
+    }
+    finalGroups.push({ name: "🏠 家宽优选", type: "fallback", url: testURL, interval: testInterval, proxies: resiProxies });
+  }
+
+  // 地区轮询负载均衡派生（enableRegionRoundRobin）：成员 = 地区桶 ∩ 低倍率(download)桶，>= 2 才派生
+  const regionRrNamesById = {};
+  const regionRrGroups = [];
+  if (USER_CONFIG.enableRegionRoundRobin) {
+    Object.keys(REGION_NAMES).forEach(id => {
+      if (MIXED_REGION_IDS.includes(id)) return;
+      const regionNodes = BUCKETS[id] || [];
+      const rrMembers = dedupe(regionNodes.filter(n => BUCKETS.download.includes(n)));
+      if (rrMembers.length < 2) return;
+      const rrName = `🔄 负载均衡-轮询 (${id.toUpperCase()})`;
+      regionRrNamesById[id] = rrName;
+      regionRrGroups.push({ id, name: rrName, proxies: [...rrMembers] });
+    });
   }
 
   // 下载策略
-  finalGroups.push(buildSelect("⏬ 下载策略", ["DIRECT", "🔄 负载均衡-轮询", "🚀 自动选择", ...BUCKETS.download]));
+  finalGroups.push(buildSelect("⏬ 下载策略", dedupe(["DIRECT", "🔄 负载均衡-轮询", ...Object.values(regionRrNamesById), "🚀 自动选择", ...BUCKETS.download])));
   finalGroups.push({ name: "🔄 负载均衡-轮询", type: "load-balance", strategy: "round-robin", url: testURL, interval: 300, lazy: true, proxies: BUCKETS.download, hidden: true });
 
   // 高倍率优选（隔离后跨地区聚合；专用组仅含高倍率节点，组引用进手动选择与各应用组便于点名）
@@ -1424,15 +1458,23 @@ function main(config, extConfig) {
   finalGroups.push(buildSelect("🐟 漏网之鱼", dedupe(fallbackProxies)));
 
   // 哈希负载均衡
+  const hashInsertedIds = new Set();
   if (USER_CONFIG.enableRegionHashLB) {
     Object.keys(REGION_NAMES).forEach(id => {
       if (!MIXED_REGION_IDS.includes(id) && BUCKETS[id] && BUCKETS[id].length > 1) {
         const hashGroupName = `⚖️ 负载均衡-哈希 (${id.toUpperCase()})`;
         finalGroups.push({ name: hashGroupName, type: "load-balance", strategy: "consistent-hashing", url: testURL, interval: testInterval, lazy: true, proxies: [...BUCKETS[id]], hidden: true });
         BUCKETS[id].unshift(hashGroupName);
+        hashInsertedIds.add(id);
       }
     });
   }
+
+  // 地区轮询派生组：建组并前插到对应地区组头部（哈希块已先 unshift，最终地区组顺序 [哈希, 轮询, ...节点]）
+  regionRrGroups.forEach(({ id, name, proxies }) => {
+    finalGroups.push({ name, type: "load-balance", strategy: "round-robin", url: testURL, interval: testInterval, lazy: true, proxies, hidden: true });
+    BUCKETS[id].splice(hashInsertedIds.has(id) ? 1 : 0, 0, name);
+  });
 
   // 大区国家策略组
   Object.entries(REGION_NAMES).forEach(([id, name]) => {

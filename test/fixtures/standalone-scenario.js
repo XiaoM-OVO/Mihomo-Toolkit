@@ -38,6 +38,12 @@ function buildSubscription() {
     { name: '🇭🇰 香港 下载 0.5x 10', type: 'ss', server: '1.1.1.3', port: 443, cipher: 'aes-128-gcm', password: 'p8' },
     { name: '🇭🇰 香港 高倍率 x3.5 11', type: 'ss', server: '1.1.1.4', port: 443, cipher: 'aes-128-gcm', password: 'p9' },
     { name: '🧪 测试 香港 实验 12', type: 'ss', server: '1.1.1.5', port: 443, cipher: 'aes-128-gcm', password: 'p10' },
+    // 进入下载桶的节点：地区轮询派生需要同地区 ≥2 个下载桶成员（与 10 共同满足）
+    { name: '🇭🇰 香港 下载 0.3x 14', type: 'ss', server: '1.1.1.6', port: 443, cipher: 'aes-128-gcm', password: 'p13' },
+    // 家宽节点：地区家宽派生需要 ≥2 个地区、每地区 ≥2 个家宽节点（与 06 共同满足美国，15/16 满足香港）
+    { name: '🇭🇰 香港 家宽 15', type: 'ss', server: '1.1.1.7', port: 443, cipher: 'aes-128-gcm', password: 'p14' },
+    { name: '🇭🇰 香港 家宽 16', type: 'ss', server: '1.1.1.8', port: 443, cipher: 'aes-128-gcm', password: 'p15' },
+    { name: '🇺🇸 美国 家宽 17', type: 'ss', server: '3.3.3.3', port: 443, cipher: 'aes-128-gcm', password: 'p16' },
     // 广告引流：应当被前置拦截
     { name: '官网 https://t.me/example 防失联 点击入群', type: 'ss', server: '7.7.7.1', port: 443, cipher: 'aes-128-gcm', password: 'p11' },
     // 信息公告节点：应进入看板而不是节点池
@@ -100,6 +106,18 @@ const SCENARIOS = [
       isolateHighMulti: true,
       isolateExperimental: true,
       enableDomesticGroup: true,
+      logLevel: 'silent',
+    },
+  },
+  {
+    // 地区派生：同时开启地区轮询 / 地区家宽 / 地区哈希，钉住三类派生组的成员与插入顺序
+    name: 'region-derive',
+    fixture: 'standalone-mihomo-toolkit.region-derive.golden.json',
+    overrides: {
+      enableRegionHashLB: true,
+      enableRegionRoundRobin: true,
+      enableResidential: true,
+      enableRegionResidential: true,
       logLevel: 'silent',
     },
   },

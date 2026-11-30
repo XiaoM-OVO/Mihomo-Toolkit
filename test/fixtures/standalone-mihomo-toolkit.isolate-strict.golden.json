@@ -56,7 +56,25 @@
       "udp": true
     },
     {
-      "name": "🇭🇰 香港 [03] | x3.5",
+      "name": "🇭🇰 香港 [03] 🏠",
+      "type": "ss",
+      "server": "1.1.1.7",
+      "port": 443,
+      "cipher": "aes-128-gcm",
+      "password": "p14",
+      "udp": true
+    },
+    {
+      "name": "🇭🇰 香港 [04] 🏠",
+      "type": "ss",
+      "server": "1.1.1.8",
+      "port": 443,
+      "cipher": "aes-128-gcm",
+      "password": "p15",
+      "udp": true
+    },
+    {
+      "name": "🇭🇰 香港 [05] | x3.5",
       "type": "ss",
       "server": "1.1.1.4",
       "port": 443,
@@ -65,12 +83,21 @@
       "udp": true
     },
     {
-      "name": "🇭🇰 香港 ⏬ | x10",
+      "name": "🇭🇰 香港 [01] ⏬ | x10",
       "type": "ss",
       "server": "1.1.1.3",
       "port": 443,
       "cipher": "aes-128-gcm",
       "password": "p8",
+      "udp": true
+    },
+    {
+      "name": "🇭🇰 香港 [02] ⏬ | x14",
+      "type": "ss",
+      "server": "1.1.1.6",
+      "port": 443,
+      "cipher": "aes-128-gcm",
+      "password": "p13",
       "udp": true
     },
     {
@@ -123,6 +150,15 @@
       "udp": true
     },
     {
+      "name": "🇺🇸 美国 [03] 🏠",
+      "type": "ss",
+      "server": "3.3.3.3",
+      "port": 443,
+      "cipher": "aes-128-gcm",
+      "password": "p16",
+      "udp": true
+    },
+    {
       "name": "🇩🇪 德国 | 法兰克福",
       "type": "ss",
       "server": "6.6.6.1",
@@ -169,11 +205,14 @@
       "tolerance": 50,
       "proxies": [
         "🇭🇰 香港 [01] | BGP",
+        "🇭🇰 香港 [03] 🏠",
+        "🇭🇰 香港 [04] 🏠",
         "🇯🇵 日本 [01] | 东京 专线 · WS",
         "🇯🇵 日本 [02] | 大阪 · GRPC",
         "🇸🇬 新加坡",
         "🇺🇸 美国 [01] | 洛杉矶",
         "🇺🇸 美国 [02] 🏠",
+        "🇺🇸 美国 [03] 🏠",
         "🇩🇪 德国 | 法兰克福"
       ]
     },
@@ -198,7 +237,8 @@
         "DIRECT",
         "🔄 负载均衡-轮询",
         "🚀 自动选择",
-        "🇭🇰 香港 ⏬ | x10"
+        "🇭🇰 香港 [01] ⏬ | x10",
+        "🇭🇰 香港 [02] ⏬ | x14"
       ],
       "hidden": false
     },
@@ -210,7 +250,8 @@
       "interval": 300,
       "lazy": true,
       "proxies": [
-        "🇭🇰 香港 ⏬ | x10"
+        "🇭🇰 香港 [01] ⏬ | x10",
+        "🇭🇰 香港 [02] ⏬ | x14"
       ],
       "hidden": true
     },
@@ -218,7 +259,7 @@
       "name": "🚀 高倍率优选",
       "type": "select",
       "proxies": [
-        "🇭🇰 香港 [03] | x3.5"
+        "🇭🇰 香港 [05] | x3.5"
       ],
       "hidden": false
     },
@@ -611,7 +652,9 @@
       "name": "🇭🇰 香港节点",
       "type": "url-test",
       "proxies": [
-        "🇭🇰 香港 [01] | BGP"
+        "🇭🇰 香港 [01] | BGP",
+        "🇭🇰 香港 [03] 🏠",
+        "🇭🇰 香港 [04] 🏠"
       ],
       "url": "https://cp.cloudflare.com/generate_204",
       "interval": 300,
@@ -646,7 +689,8 @@
       "type": "url-test",
       "proxies": [
         "🇺🇸 美国 [01] | 洛杉矶",
-        "🇺🇸 美国 [02] 🏠"
+        "🇺🇸 美国 [02] 🏠",
+        "🇺🇸 美国 [03] 🏠"
       ],
       "url": "https://cp.cloudflare.com/generate_204",
       "interval": 300,
