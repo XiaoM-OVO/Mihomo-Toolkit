@@ -273,6 +273,33 @@ function normalizeProxyRules(input) {
 }
 
 /**
+ * 生成用于日志输出的脱敏 IP（IPv4 抹末段、IPv6 抹后 64 位，非 IP 原样返回）。
+ *
+ * 仅用于「例行 INFO 日志」降低真实客户端地址落盘范围；安全事件（鉴权拒绝、
+ * 并发过载等 WARN/ERROR）与 debug 诊断仍使用完整地址，避免牺牲溯源能力。
+ *
+ * @param {string} ip
+ * @returns {string}
+ */
+function maskIpForLog(ip) {
+  if (!ip || typeof ip !== 'string') return String(ip || '');
+  const clean = ip.trim();
+  if (!ipaddr.isValid(clean)) return clean;
+  try {
+    let addr = ipaddr.parse(clean);
+    if (addr.kind() === 'ipv6' && addr.isIPv4MappedAddress()) addr = addr.toIPv4Address();
+    if (addr.kind() === 'ipv4') {
+      const parts = addr.toString().split('.');
+      return `${parts[0]}.${parts[1]}.${parts[2]}.*`;
+    }
+    // IPv6：保留前 4 段（/64 网络前缀），主机位统一抹除
+    return `${addr.parts.slice(0, 4).map(part => part.toString(16)).join(':')}::*`;
+  } catch {
+    return clean;
+  }
+}
+
+/**
  * 判定某个地址是否命中受信代理清单（精确 IP 或 CIDR）
  * @param {string} ip
  * @param {string[]} rules 已归一化的规则（见 normalizeProxyRules）
@@ -317,5 +344,6 @@ module.exports = {
   extractDomainOrIp,
   normalizeSubDomains,
   normalizeProxyRules,
+  maskIpForLog,
   isTrustedProxy
 };

@@ -52,6 +52,13 @@ const EXPIRY_TERMINAL_KINDS = ['expired', 'cutoff', 'stale-expired', 'stale-cuto
 const MAX_ASSET_RESOLVERS = 4;
 
 /**
+ * 上一轮各订阅源的节点数基线，仅用于「变化感知」日志（INFO 展开数量变化的源）。
+ * 不参与任何业务判定；每轮构建结束整体替换，禁用 / 已删除的源自然淘汰。
+ * @type {Map<string, number>}
+ */
+const sourceCountBaseline = new Map();
+
+/**
  * 校验一次成功拉取的订阅响应：到期 / 流量耗尽 / 空节点 / 纯占位节点均视为异常并抛出带标记的错误。
  * 所有订阅源共用，保证「异常响应」判定完全一致。
  * @param {object} rawResult 拉取结果
@@ -953,44 +960,83 @@ async function processSubscriptionSources({ subscriptions, userConfig = {}, opti
     hasFailedSub = subStatuses.some(s => s.status === 'stale' || s.status === 'failed' || s.status === 'terminal');
     hasTerminalFailure = usableSubCount === 0 && terminalCount > 0 && terminalCount === evaluatedStatuses.length;
 
-    // 仅当「全部源都命中 L1 快照」时才把来源汇总降级为 debug：
-    // 命中快照未回源，再打一份来源清单会让每个新 Host 的首次组装都刷一遍噪声。
-    // 本地文件 / URI / direct 节点、以及缓存兜底与失败源都不属于快照复用，仍应保留汇总。
+    // 来源汇总输出策略：
+    // - INFO：一行分类摘要 + 仅逐条展开「异常源」（失败 / 降级复用），健康源不再逐行刷屏，
+    //   但异常原因与终态标签仍完整保留，排查信息不降级；
+    // - DEBUG：完整逐源树（含各源节点数、过滤 / 合成 / 剥离明细）；
+    // - 全部命中 L1 新鲜快照时不回源：INFO 保持安静，debug 仍输出明细。
     const allSnapshotReuse = subSummaries.length > 0 && subSummaries.every(s => s.cached);
-    if (subSummaries.length > 0 && logger && !allSnapshotReuse) {
-      // 标题只陈述「解析完成」这一既定结果：命中 L1 快照的源并未回源，
-      // 用「拉取与解析完成」会让读者误以为整轮又重新回源了一遍。
-      const lines = [`📡 订阅源解析完成（${subSummaries.length} 个源）：`];
-      subSummaries.forEach((s, idx) => {
-        const isLast = idx === subSummaries.length - 1;
+    // 变化感知：与上一轮基线比较各源节点数，仅用于日志展开；本轮结束后整体替换基线
+    const sourceKey = s => `${s.type || 'url'}:${s.tag}`;
+    const totalNodes = subSummaries.reduce((sum, s) => sum + (s.disabled ? 0 : (Number(s.total) || 0)), 0);
+    const sourceDeltas = new Map();
+    subSummaries.forEach(s => {
+      if (s.disabled || s.failed) return;
+      const prev = sourceCountBaseline.get(sourceKey(s));
+      const current = Number(s.total) || 0;
+      if (typeof prev === 'number' && prev !== current) sourceDeltas.set(sourceKey(s), current - prev);
+    });
+    sourceCountBaseline.clear();
+    subSummaries.forEach(s => {
+      if (!s.disabled) sourceCountBaseline.set(sourceKey(s), Number(s.total) || 0);
+    });
+
+    if (subSummaries.length > 0 && logger) {
+      const renderBranch = (s, isLast) => {
         const branch = isLast ? '└──' : '├──';
         if (s.disabled) {
-          lines.push(`${branch} ${ICONS.DISABLED}${s.tag ? ` [${s.tag}]` : ''}：订阅${TERMS.DISABLED}（跳过回源）`);
-        } else if (s.failed) {
-          const expiryLabel = { expired: '已失效', 'stale-expired': '已失效', cutoff: '已停用', 'stale-cutoff': '已停用' }[s.terminalKind];
-          lines.push(`${branch} ${buildSubscriptionStateLine({ ...s, expiryLabel })}`);
-        } else {
-          const origin = describeOrigin(s.origin);
-          const details = [`来源：${origin.label}`];
-          if (s.filtered > 0) details.push(`过滤 ${s.filtered} 说明节点`);
-          if (s.synth > 0) details.push(`合成 ${s.synth} 看板`);
-          if (s.stripped > 0) details.push(`🛡️ 剥离 ${s.stripped} 越权`);
-          const detailStr = `（${details.join(' · ')}）`;
-          const singleNode = s.type === 'uri' || s.origin === 'direct';
-          const namePart = singleNode ? `${s.nameHint}${s.tag ? ` [${s.tag}]` : ''}` : `[${s.tag}]`;
-          lines.push(`${branch} ${origin.icon} ${namePart}：${s.total} 个节点${detailStr}`);
+          return `${branch} ${ICONS.DISABLED}${s.tag ? ` [${s.tag}]` : ''}：订阅${TERMS.DISABLED}（跳过回源）`;
         }
-      });
-      logger.info(lines.join('\n'));
-    } else if (subSummaries.length > 0 && logger) {
-      // 全部源复用快照：info 级保持安静，但 debug 仍需逐订阅标明本次数据来源。
-      if (typeof logger.debug === 'function') {
-        const lines = [`📡 全部订阅源${TERMS.SNAPSHOT}，未发起${TERMS.FETCH}（${subSummaries.length} 个源）：`];
-        subSummaries.forEach((s, idx) => {
-          const branch = idx === subSummaries.length - 1 ? '└──' : '├──';
-          lines.push(`${branch} ${ICONS.SNAPSHOT} [${s.tag}]：${s.total} 个节点（来源：${TERMS.SNAPSHOT}）`);
+        if (s.failed) {
+          const expiryLabel = { expired: '已失效', 'stale-expired': '已失效', cutoff: '已停用', 'stale-cutoff': '已停用' }[s.terminalKind];
+          return `${branch} ${buildSubscriptionStateLine({ ...s, expiryLabel })}`;
+        }
+        const origin = describeOrigin(s.origin);
+        const details = [`来源：${origin.label}`];
+        if (s.filtered > 0) details.push(`过滤 ${s.filtered} 说明节点`);
+        if (s.synth > 0) details.push(`合成 ${s.synth} 看板`);
+        if (s.stripped > 0) details.push(`🛡️ 剥离 ${s.stripped} 越权`);
+        const delta = sourceDeltas.get(sourceKey(s));
+        if (typeof delta === 'number') details.push(`较上次 ${delta > 0 ? '+' : ''}${delta}`);
+        const detailStr = `（${details.join(' · ')}）`;
+        const singleNode = s.type === 'uri' || s.origin === 'direct';
+        const namePart = singleNode ? `${s.nameHint}${s.tag ? ` [${s.tag}]` : ''}` : `[${s.tag}]`;
+        return `${branch} ${origin.icon} ${namePart}：${s.total} 个节点${detailStr}`;
+      };
+      const renderBranches = list => list.map((s, idx) => renderBranch(s, idx === list.length - 1));
+
+      if (allSnapshotReuse) {
+        if (typeof logger.debug === 'function') {
+          logger.debug([
+            `📡 全部订阅源${TERMS.SNAPSHOT}，未发起${TERMS.FETCH}（${subSummaries.length} 个源）：`,
+            ...subSummaries.map((s, idx) =>
+              `${idx === subSummaries.length - 1 ? '└──' : '├──'} ${ICONS.SNAPSHOT} [${s.tag}]：${s.total} 个节点（来源：${TERMS.SNAPSHOT}）`)
+          ].join('\n'));
+        }
+      } else {
+        const counts = { fetch: 0, snapshot: 0, stale: 0, single: 0, file: 0, failed: 0, disabled: 0 };
+        subSummaries.forEach(s => {
+          if (s.disabled) counts.disabled++;
+          else if (s.failed) counts.failed++;
+          else if (s.stale) counts.stale++;
+          else if (s.type === 'uri' || s.origin === 'direct') counts.single++;
+          else if (s.origin === 'file') counts.file++;
+          else if (s.cached) counts.snapshot++;
+          else counts.fetch++;
         });
-        logger.debug(lines.join('\n'));
+        const summaryParts = [
+          ['fetch', '回源'], ['snapshot', '复用快照'], ['stale', '降级复用'],
+          ['single', '单节点'], ['file', '本地文件'], ['failed', '失败'], ['disabled', '已禁用']
+        ].filter(([key]) => counts[key] > 0).map(([key, label]) => `${label} ${counts[key]}`);
+        // 异常源（失败 / 降级复用）与节点数变化源逐条展开；禁用源是用户意图，其余明细留在 debug
+        const expanded = subSummaries.filter(s => !s.disabled && (s.failed || s.stale || sourceDeltas.has(sourceKey(s))));
+        logger.info([
+          `📡 订阅源解析完成（${subSummaries.length} 个源 · 共 ${totalNodes} 个节点）：${summaryParts.join(' · ')}`,
+          ...renderBranches(expanded)
+        ].join('\n'));
+        if (typeof logger.debug === 'function') {
+          logger.debug([`📡 订阅源明细（${subSummaries.length} 个源）：`, ...renderBranches(subSummaries)].join('\n'));
+        }
       }
     }
 
@@ -1054,5 +1100,6 @@ async function processSubscriptionSources({ subscriptions, userConfig = {}, opti
 module.exports = {
   isSubEnabled,
   processSubscriptionSources,
-  applySubscriptionGuards
+  applySubscriptionGuards,
+  sourceCountBaseline
 };

@@ -20,7 +20,7 @@ const { absolutizeMountPaths } = require('../config/mounts');
 const { resolveUaVariantPatterns, matchUaVariant } = require('../config/ua-variant');
 const { UA_OS_PARAM_VALUES, UA_OS_PARAM_TO_OSTYPE, UA_VARIANT_OS } = require('../data/ua-variants');
 const { expandIncludes } = require('../config/include');
-const { normalizeSubDomains, normalizeProxyRules, isTrustedProxy } = require('../infra/ip');
+const { normalizeSubDomains, normalizeProxyRules, isTrustedProxy, maskIpForLog } = require('../infra/ip');
 const { renderDelivery } = require('../strategy/delivery-overlay');
 const { chineseConvert } = require('../core/chinese-sync');
 const pkg = require('../../package.json');
@@ -556,6 +556,8 @@ function startServer(options = {}) {
         localConfig = await getOrReloadConfig();
 
         const clientIp = resolveClientIp(req, normalizeProxyRules(localConfig.trustedProxies));
+        // 例行 INFO 日志只落盘脱敏地址；安全事件（WARN/ERROR）与 debug 仍用完整地址
+        const clientIpForLog = maskIpForLog(clientIp);
         const userAgent = (req.headers && req.headers['user-agent']) || 'unknown';
 
         let safeUrl = reqUrl.pathname;
@@ -586,7 +588,7 @@ function startServer(options = {}) {
         }
 
         // 鉴权通过后才输出请求行：未授权请求只保留一条拒绝日志，避免被扫描器刷屏
-        serverLogger.info(`🌐 收到订阅请求 ${reqId}：${req.method} ${safeUrl}（来自 ${clientIp}）`);
+        serverLogger.info(`🌐 收到订阅请求 ${reqId}：${req.method} ${safeUrl}（来自 ${clientIpForLog}）`);
         if (localConfig.logLevel === 'debug' || reqUrl.searchParams.has('debug')) {
           serverLogger.debug(`🔍 客户端信息 ${reqId}：${clientIp} · User-Agent: ${userAgent}`);
         }
@@ -710,7 +712,7 @@ function startServer(options = {}) {
           const variant = matchUaVariant(userAgent, patterns);
           if (variant) {
             osTypePatch = UA_VARIANT_OS[variant];
-            serverLogger.info(`📱 UA 命中 ${variant} 变体，按 osType=${osTypePatch} 下发（剥除进程规则）<- ${clientIp}`);
+            serverLogger.info(`📱 UA 命中 ${variant} 变体，按 osType=${osTypePatch} 下发（剥除进程规则）<- ${clientIpForLog}`);
           }
         }
         if (osTypePatch !== null && osTypePatch !== userConfig.osType) {
@@ -763,7 +765,7 @@ function startServer(options = {}) {
 
           if (refreshCooldownSec > 0 && elapsedSec < refreshCooldownSec) {
             const remainingSec = Math.ceil(refreshCooldownSec - elapsedSec);
-            serverLogger.info(`⏳ 刷新冷却中（剩余 ${formatDuration(remainingSec * 1000)}），直接返回最新缓存 <- ${clientIp}`);
+            serverLogger.info(`⏳ 刷新冷却中（剩余 ${formatDuration(remainingSec * 1000)}），直接返回最新缓存 <- ${clientIpForLog}`);
             forceRefresh = false;
           } else {
             lastRefreshTimes.set(refreshKey, now);
@@ -772,7 +774,7 @@ function startServer(options = {}) {
               lastRefreshTimes.set(refreshKey, now);
             }
             forceRefresh = true;
-            serverLogger.info(`🔄 收到强制刷新请求，绕过缓存直接回源 <- ${clientIp}`);
+            serverLogger.info(`🔄 收到强制刷新请求，绕过缓存直接回源 <- ${clientIpForLog}`);
           }
         }
 

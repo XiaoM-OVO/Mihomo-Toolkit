@@ -68,9 +68,20 @@ const TAG_COLORS = {
   Warn: ANSI.boldYellow
 };
 
+/**
+ * 生成带本地时区偏移的 ISO 8601 时间戳。
+ *
+ * 形如 `2026-11-30T13:01:22+08:00`：跨天/跨月/跨年可排序，且带偏移量，
+ * 直接被 Loki / ELK / journald 识别，无需依赖读取端所在的时区猜测。
+ */
 function formatTimestamp(date = new Date()) {
   const pad = n => String(n).padStart(2, '0');
-  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+  const offsetMinutes = -date.getTimezoneOffset();
+  const sign = offsetMinutes >= 0 ? '+' : '-';
+  const absOffset = Math.abs(offsetMinutes);
+  const offset = `${sign}${pad(Math.floor(absOffset / 60))}:${pad(absOffset % 60)}`;
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}` +
+    `T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}${offset}`;
 }
 
 function redactText(text) {
@@ -184,12 +195,12 @@ class Logger {
 
     const coloredTag = this.colorize(tagColor, paddedTag);
 
-    // 时间戳部分 (定宽 9 字符: "HH:mm:ss ")
+    // 时间戳部分 (ISO 8601 含时区偏移，宽度随输出格式自适应)
     const timeStr = this.timestamps ? `${formatTimestamp()} ` : '';
     const coloredTime = this.timestamps ? this.colorize(ANSI.gray, timeStr) : '';
 
     // 多行树形分支对齐 (计算前缀纯文本长度以保持对齐)
-    const prefixPlainLen = (this.timestamps ? 9 : 0) + this.tagWidth;
+    const prefixPlainLen = timeStr.length + this.tagWidth;
     const indentSpace = ' '.repeat(prefixPlainLen);
 
     const lines = rawMsg.split('\n');

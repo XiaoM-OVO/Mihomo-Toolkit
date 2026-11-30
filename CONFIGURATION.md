@@ -558,6 +558,8 @@ servicesConfigFile: "./services.config.yaml"
 | `include` | `string[]` | `[]` | `local` | `override` | **通用配置片段挂载**：引入外部 yaml/json 片段，主配置优先，数组并集去重，支持递归 include。 |
 | `servicesConfigFile` | `string` | `''` | `local` | `override` | **外部服务扩展文件**：挂载外部 `.js`、`.yaml` 或 `.json` 自定义服务编目文件。 |
 
+> 💡 **日志格式约定**：时间戳统一为带本地时区偏移的 ISO 8601（如 `2026-11-30T13:01:22+08:00`），跨天可排序、可被 Loki / ELK 直接解析；服务端例行 INFO 请求日志中的客户端 IP 已脱敏（IPv4 抹末段、IPv6 抹后 64 位），完整地址仅出现在 `debug` 级与鉴权拒绝 / 过载等安全事件日志中，兼顾隐私与溯源。订阅源汇总在 INFO 级收敛为一行分类摘要（含聚合节点总数与回源 / 快照 / 降级 / 失败等计数），仅失败、降级与节点数变化源逐条展开（变化源标注「较上次 ±N」，基线为进程内上一轮构建，重启后首轮不输出增减）；各源节点数、过滤 / 合成 / 剥离等完整明细保留在 `debug`。
+
 ```yaml
 # 示例
 trafficDirection: "split"

@@ -12,9 +12,18 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
 
-const { isPrivateIp, isPrivateIPv6, normalizeProxyRules, isTrustedProxy } = require('../../src/infra/ip');
+const { isPrivateIp, isPrivateIPv6, normalizeProxyRules, isTrustedProxy, maskIpForLog } = require('../../src/infra/ip');
 
 describe('【Security】IP 分类原语 (ip-classification)', () => {
+  it('maskIpForLog - 例行日志脱敏：IPv4 抹末段、IPv6 抹后 64 位、非 IP 原样', () => {
+    assert.strictEqual(maskIpForLog('182.204.235.54'), '182.204.235.*');
+    assert.strictEqual(maskIpForLog('::ffff:192.168.1.5'), '192.168.1.*');
+    assert.strictEqual(maskIpForLog('2001:db8:85a3:1234:5678:8a2e:370:7334'), '2001:db8:85a3:1234::*');
+    assert.strictEqual(maskIpForLog('unknown'), 'unknown');
+    assert.strictEqual(maskIpForLog(''), '');
+    assert.strictEqual(maskIpForLog(null), '');
+  });
+
   it('normalizeProxyRule - IPv4 映射 CIDR 同步换算前缀长度', () => {
     // ::ffff:192.168.1.0/120 ≡ 192.168.1.0/24；旧实现保留 bits=120，
     // 下游 parseCIDR 抛错导致规则静默失效

@@ -501,22 +501,28 @@ describe('【Security】常驻服务安全姿态与防御 (server-security)', ()
       }
     });
 
-    it('server - 配置 trustedProxies 后才采信 X-Forwarded-For', async () => {
+    it('server - 配置 trustedProxies 后才采信 X-Forwarded-For（INFO 脱敏 / debug 全量）', async () => {
       const messages = [];
       const captureLogger = {
         info(msg) { messages.push(String(msg)); },
-        warn() {}, error() {}, debug() {}, success() {}, log() {},
+        warn() {}, error() {}, debug(msg) { messages.push(String(msg)); }, success() {}, log() {},
         child() { return this; },
         isLevelEnabled() { return true; }
       };
       const { dir, configFile } = makeFixture('trustedProxies:\n  - "127.0.0.1"\n');
       const { server, port } = await startTestServer({ host: '127.0.0.1', configPath: configFile, logger: captureLogger });
       try {
-        await get(port, '/sub', { 'X-Forwarded-For': '203.0.113.7' });
+        await get(port, '/sub?debug=1', { 'X-Forwarded-For': '203.0.113.7' });
         await new Promise(resolve => setTimeout(resolve, 20));
         const requestLine = messages.find(msg => msg.includes('收到订阅请求'));
         assert.ok(requestLine, '必须输出请求行');
-        assert.match(requestLine, /203\.0\.113\.7/);
+        // 例行 INFO 只落盘脱敏地址，避免真实客户端 IP 明文入盘
+        assert.match(requestLine, /203\.0\.113\.\*/);
+        assert.doesNotMatch(requestLine, /203\.0\.113\.7/);
+        // debug 级保留完整地址，供排查反代链路
+        const debugLine = messages.find(msg => msg.includes('客户端信息'));
+        assert.ok(debugLine, 'debug 级应输出客户端信息行');
+        assert.match(debugLine, /203\.0\.113\.7/);
       } finally {
         server.close();
         fs.rmSync(dir, { recursive: true, force: true });

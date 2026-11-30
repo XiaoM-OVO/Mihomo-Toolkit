@@ -4,12 +4,14 @@ const { buildProfile, safeFetchText } = require('../../src/index.js');
 const { profileCache } = require('../../src/io/cache.js');
 const { subFailureBackoff, subStaleCache, recordSubFetchFailure } = require('../../src/io/fetcher.js');
 const { createStatelessResilienceContext } = require('../../src/pipeline/resilience.js');
+const { sourceCountBaseline } = require('../../src/pipeline/ingestion.js');
 
 // 单订阅失败退避与原始订阅快照 (L1) 都是进程级内存状态，测试之间必须隔离
 beforeEach(() => {
   subFailureBackoff.clear();
   subStaleCache.clear();
   profileCache.clear();
+  sourceCountBaseline.clear();
 });
 
 // 合法订阅内容（Base64 编码，含 2 个节点；使用域名服务器避免触发假IP清洗规则）
@@ -459,6 +461,93 @@ describe('【Pipeline】订阅拉取容灾与重试降级 (fetch-resilience)', (
         false,
         '未回源的组装不应输出来源汇总树'
       );
+    } finally {
+      restoreFetch();
+    }
+  });
+
+  test('异常源逐条展开、健康源折叠为一行分类摘要', async () => {
+    globalThis.fetch = async (input) => {
+      const url = String(input?.url || input);
+      if (url.includes('/bad')) return new Response('boom', { status: 500 });
+      return new Response(SUB_CONTENT, { status: 200 });
+    };
+    const logs = [];
+    const mockLogger = {
+      debug: (msg) => logs.push({ level: 'debug', msg }),
+      info: (msg) => logs.push({ level: 'info', msg }),
+      warn: (msg) => logs.push({ level: 'warn', msg }),
+      error: (msg) => logs.push({ level: 'error', msg }),
+      isLevelEnabled: () => true,
+      child: () => mockLogger
+    };
+    try {
+      await buildProfile({
+        subscriptions: [
+          { url: 'http://93.184.216.34/ok', tag: 'OK1' },
+          { url: 'http://93.184.216.34/bad', tag: 'BAD1' }
+        ],
+        minorNodeThreshold: 1
+      }, { mode: 'config', production: true, logger: mockLogger });
+
+      const infos = logs.filter(l => l.level === 'info' && l.msg.includes('订阅源解析完成'));
+      assert.equal(infos.length, 1, 'INFO 只应输出一条来源摘要');
+      const msg = infos[0].msg;
+      assert.match(msg, /共 2 个节点/, '摘要应包含聚合节点总数');
+      assert.match(msg, /回源 1/, '摘要应包含回源计数');
+      assert.match(msg, /失败 1/, '摘要应包含失败计数');
+      // 异常源保留逐条明细（标签 + 失败原因），健康源折叠进摘要不再逐行
+      assert.match(msg, /BAD1/);
+      assert.doesNotMatch(msg, /OK1/, '健康源不应逐条展开');
+
+      const detail = logs.find(l => l.level === 'debug' && l.msg.includes('订阅源明细'));
+      assert.ok(detail, 'debug 应保留完整逐源明细');
+      assert.match(detail.msg, /OK1/);
+      assert.match(detail.msg, /BAD1/);
+    } finally {
+      restoreFetch();
+    }
+  });
+
+  test('节点数变化：INFO 展开变化源并标注较上次增减', async () => {
+    const makeContent = count => Buffer.from(`
+proxies:
+${Array.from({ length: count }, (_, i) => `  - name: "🇭🇰 香港 0${i + 1}"
+    type: ss
+    server: hk${i + 1}.domain.com
+    port: 443
+    cipher: aes-256-gcm
+    password: test`).join('\n')}
+`.trim()).toString('base64');
+
+    let current = makeContent(3);
+    globalThis.fetch = async () => new Response(current, { status: 200 });
+    const logs = [];
+    const mockLogger = {
+      debug: (msg) => logs.push({ level: 'debug', msg }),
+      info: (msg) => logs.push({ level: 'info', msg }),
+      warn: (msg) => logs.push({ level: 'warn', msg }),
+      error: (msg) => logs.push({ level: 'error', msg }),
+      isLevelEnabled: () => true,
+      child: () => mockLogger
+    };
+    const config = baseConfig('http://93.184.216.34/node-delta');
+    try {
+      // 首轮：建立基线，不应出现「较上次」
+      await buildProfile(config, { mode: 'config', production: true, logger: mockLogger });
+      const first = logs.find(l => l.level === 'info' && l.msg.includes('订阅源解析完成'));
+      assert.ok(first, '首轮应输出摘要');
+      assert.match(first.msg, /共 3 个节点/);
+      assert.doesNotMatch(first.msg, /较上次/, '首轮没有基线，不应标注增减');
+
+      // 次轮：节点数 3 ➔ 1，强制回源后应展开该源并标注 -2
+      current = makeContent(1);
+      await buildProfile(config, { mode: 'config', production: true, forceRefresh: true, logger: mockLogger });
+      const second = logs.filter(l => l.level === 'info' && l.msg.includes('订阅源解析完成')).pop();
+      assert.ok(second, '次轮应输出摘要');
+      assert.match(second.msg, /共 1 个节点/);
+      assert.match(second.msg, /\[A\]/, '数量变化的源应逐条展开');
+      assert.match(second.msg, /较上次 -2/);
     } finally {
       restoreFetch();
     }

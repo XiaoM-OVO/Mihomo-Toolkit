@@ -18,6 +18,25 @@ describe('【Core】统一分级终端 Logger (logger)', () => {
     assert.equal(logs.length, 0);
   });
 
+  it('format - 时间戳为带时区偏移的 ISO 8601，多行缩进随宽度自适应', () => {
+    const logs = [];
+    const logger = createLogger({
+      tag: 'CLI',
+      level: 'info',
+      colors: false,
+      out: (msg) => logs.push(msg)
+    });
+
+    logger.info('line1\nline2');
+    assert.match(
+      logs[0],
+      /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}[+-]\d{2}:\d{2} \[CLI\]\s+line1$/m
+    );
+    const lines = logs[0].split('\n');
+    // 缩进 = 时间戳(25) + 空格(1) + 标签宽度(12) + 分隔空格(1)
+    assert.equal(lines[1], `${' '.repeat(25 + 1 + 12)} line2`);
+  });
+
   it('filter - warn 模式仅放行 warn 与 error', () => {
     const logs = [];
     const logger = createLogger({
