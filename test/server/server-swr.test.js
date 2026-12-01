@@ -434,7 +434,11 @@ subscriptions:
       let fetchCount = 0;
       let finishFlight;
 
-      globalThis.fetch = async () => {
+      // 仅对本用例的订阅计数并挂起：前序用例遗留的后台预热 / 轮询可能仍在调用全局 fetch，
+      // 若一并计数会把它们的回源误算进单飞断言（CI 慢时更容易触发）。
+      globalThis.fetch = async (input) => {
+        const url = String(input?.url || input);
+        if (!url.includes('/shared-sub')) return new Response(SUB_YAML, { status: 200 });
         fetchCount++;
         await new Promise(r => { finishFlight = r; });
         return new Response(SUB_YAML, { status: 200 });
