@@ -205,6 +205,387 @@ function buildBuiltinAppRecipes({
 }
 
 /**
+ * 节点路由入桶：按信息节点 / 特殊节点 / 专属组声明 / 特征池 / 节点池 / 地区桶的次序分发。
+ * 池只描述身份，一份节点可同时属于多个池（多维事实保留，不互相截断）。
+ */
+function routeNodesToBuckets(classifiedNodes, buckets, poolMatchers, regionDefs) {
+  classifiedNodes.forEach(item => {
+    if (item.skip) return;
+    const finalName = item.proxy?.name || item.rawName;
+
+    if (item.isInfo) {
+      addToBucket(buckets.info, finalName);
+      return;
+    }
+
+    if (item.isSpecial) {
+      addToBucket(buckets.special, finalName);
+      return;
+    }
+
+    // 节点专属策略组声明 (保持现有语义：groupTags 专用于目标定制组，不随大流进入常规地区桶与主力标准池)
+    const groupTags = item.groupTags || getTrustedProxyMetadata(item.proxy, 'groupTags');
+    const hasGroupTags = Array.isArray(groupTags) && groupTags.length > 0;
+    if (hasGroupTags) {
+      return;
+    }
+
+    // 业务特征池与专用池并行分发 (多维事实保留，不互相截断)
+    // 🌟 将节点加入其命中的通用业务特征池 (AI, 流媒体, 游戏等)；跳过由专用分支独立维护的桶，避免重复入桶
+    (item.featurePools || []).forEach(p => {
+      if (DEDICATED_FEATURE_POOLS.has(p)) return;
+      if (!buckets[p]) buckets[p] = [];
+      addToBucket(buckets[p], finalName);
+    });
+
+    // 节点池分发：一份节点可以同时属于多个池（池只描述身份，不互相截断）
+    const matchedPools = poolMatchers.filter(matcher => matcher.test(item));
+    matchedPools.forEach(({ def }) => {
+      if (!buckets[def.bucket]) buckets[def.bucket] = [];
+      addToBucket(buckets[def.bucket], finalName);
+    });
+
+    // 家宽池按地区记录，供 residentialNodeGroups 注入使用
+    if (matchedPools.some(({ def }) => def.name === POOL_NAMES.residential)) {
+      const resiKey = item.regionInfo?.id || 'other';
+      if (!buckets.resiRegionMap[resiKey]) buckets.resiRegionMap[resiKey] = [];
+      addToBucket(buckets.resiRegionMap[resiKey], finalName);
+    }
+
+    // 主力地区组与全量标准池门禁判定 (Main Region & AllStandard Gating)
+    if (item.isUnknownRegion) {
+      addToBucket(buckets.unknown, finalName);
+      return;
+    }
+
+    // 隔离门禁：命中隔离池的成员从主力地区桶与全量标准池中剔除（池桶里仍然保留）
+    if (matchedPools.some(({ def }) => def.isolate)) {
+      return;
+    }
+
+    // 正常合格进入大区桶与主力标准池
+    const rKey = item.regionInfo
+      ? (item.regionInfo.id || regionDefs.find(r => r.name === item.regionInfo.name)?.id || 'other')
+      : 'other';
+    if (!buckets[rKey]) buckets[rKey] = [];
+    addToBucket(buckets[rKey], finalName);
+
+    if (rKey !== 'cn') {
+      addToBucket(buckets.allStandard, finalName);
+    }
+  });
+}
+
+/** 已登记地区与大洲的「身份 → 展示组名」映射（供下游 AI 偏好组等引用解析） */
+function buildRegionNameMap(regionDefs) {
+  const regionNames = {};
+  regionDefs.forEach(r => {
+    regionNames[r.id] = r.groupName;
+  });
+  CONTINENT_DEFS.forEach(c => {
+    regionNames[c.id] = c.groupName;
+  });
+  return regionNames;
+}
+
+/**
+ * 小众地区与大洲折叠：核心大区（coreRegions）或节点数达到 minorNodeThreshold 的
+ * 保持独立建组，其余折叠进所属大洲组或 other。
+ */
+function foldMinorRegions(buckets, regionDefs, userConfig) {
+  const defaultCoreList = FIELDS_BY_KEY.coreRegions ? FIELDS_BY_KEY.coreRegions.default : ['cn', 'hk', 'tw', 'jp', 'kr', 'sg', 'us'];
+  const rawCoreList = Array.isArray(userConfig.coreRegions) ? userConfig.coreRegions : defaultCoreList;
+  const coreRegionIds = new Set(rawCoreList.map(k => String(k).toLowerCase()));
+  const threshold = userConfig.minorNodeThreshold ?? 3;
+
+  regionDefs.forEach(r => {
+    const isCore = coreRegionIds.has(r.id.toLowerCase()) || coreRegionIds.has(r.name.toLowerCase());
+    const nodes = buckets[r.id];
+    if (nodes && nodes.length > 0) {
+      if (isCore || nodes.length >= threshold) {
+        // 主力免折叠大区或节点数达到阈值：保持独立建组
+      } else {
+        // 小众地区节点折叠进大洲组或 other
+        const targetContinent = r.foldGroup || r.group || 'other';
+        if (!buckets[targetContinent]) buckets[targetContinent] = [];
+        buckets[targetContinent].push(...nodes);
+        buckets[r.id] = [];
+      }
+    }
+  });
+
+  // 处理大洲折叠
+  CONTINENT_DEFS.forEach(continent => {
+    const isCore = coreRegionIds.has(continent.id.toLowerCase());
+    const nodes = buckets[continent.id];
+    if (nodes && nodes.length > 0) {
+      if (!isCore && nodes.length < threshold) {
+        buckets.other.push(...nodes);
+        buckets[continent.id] = [];
+      }
+    }
+  });
+}
+
+/** 桶构成 debug 摘要：地区桶区分主力 / 低倍率，另列 other、特殊节点与各节点池 */
+function logBucketComposition(buckets, regionNames, regionDefs, poolDefs, classifiedNodes, logger) {
+  if (!logger || typeof logger.debug !== 'function') return;
+  // 低倍率节点名集合一次性预构建，避免「每个桶 × 每个成员」的双重线性扫描
+  const lowMultiNames = new Set(
+    classifiedNodes
+      .filter(n => n?.attrs?.isLowMulti)
+      .map(n => n.proxy?.name || n.rawName)
+  );
+  Object.keys(regionNames).forEach(k => {
+    const gName = regionNames[k];
+    const list = buckets[k] || [];
+    if (list.length > 0) {
+      const rDef = regionDefs.find(r => r.id === k) || CONTINENT_DEFS.find(c => c.id === k);
+      const iconPrefix = rDef?.icon ? `${rDef.icon} ` : '';
+      const lowMultiCount = list.filter(name => lowMultiNames.has(name)).length;
+      const mainCount = list.length - lowMultiCount;
+      const detailParts = [`主力: ${mainCount}`];
+      if (lowMultiCount > 0) detailParts.push(`低倍率: ${lowMultiCount}`);
+      logger.debug(`📦 [${iconPrefix}${gName}] 汇入 ${list.length} 个节点（${detailParts.join(' · ')}）`);
+    }
+  });
+
+  if (buckets.other?.length > 0) {
+    logger.debug(`📦 [🌐 ${groupName(GROUP_KEYS.other)}] 汇入 ${buckets.other.length} 个节点`);
+  }
+  if (buckets.special?.length > 0) {
+    logger.debug(`📦 [📌 特殊节点] 汇入 ${buckets.special.length} 个节点`);
+  }
+  poolDefs.forEach(def => {
+    const members = buckets[def.bucket] || [];
+    if (members.length > 0) {
+      logger.debug(`📦 [节点池 ${def.name}] 汇入 ${members.length} 个节点`);
+    }
+  });
+}
+
+/** 池状态逐条写入激活摘要：未启用 / 按需未引用 / 已启用但为空 / 已建组，四态都不得静默 */
+function tracePoolMaterialization(trace, poolDefs, buckets, isPoolMaterialized, poolMembers) {
+  if (!trace) return;
+  const activePoolNames = new Set(poolDefs.map(def => def.name));
+  for (const def of BUILTIN_POOL_DEFS) {
+    if (activePoolNames.has(def.name)) continue;
+    trace.add({
+      kind: 'pool',
+      id: def.name,
+      status: 'skipped',
+      code: def.gated === true ? 'gated' : 'not-enabled',
+      detail: def.gated === true
+        ? '未启用（需 enableIsolation: true）'
+        : '未启用（当前配置未包含该池）'
+    });
+  }
+  for (const def of poolDefs) {
+    const members = poolMembers(def).length;
+    if (!isPoolMaterialized(def)) {
+      trace.add({
+        kind: 'pool',
+        id: def.name,
+        status: 'skipped',
+        code: 'not-referenced',
+        detail: '按需池：未被分流目标或组声明引用，未建组'
+      });
+    } else if (members === 0) {
+      trace.add({
+        kind: 'pool',
+        id: def.name,
+        status: 'empty',
+        code: 'no-members',
+        detail: '已启用但暂无成员，未建组'
+      });
+    } else {
+      trace.add({
+        kind: 'pool',
+        id: def.name,
+        status: 'active',
+        code: 'materialized',
+        members,
+        detail: def.group === 'always' ? '恒在池：已建组' : '按需池：被引用后建组'
+      });
+    }
+  }
+}
+
+/**
+ * 🏠 家宽按地区派生（enableRegionResidential）：为每个有 ≥2 家宽节点的地区生成隐藏 fallback 组，
+ * 并插入家宽优选组 proxies 头部（家宽优选成为目录组：点开先选地区再落节点）。
+ * 双层 fallback 形成自动兜底链：地区内节点挂自动挪、地区恢复自动归位；
+ * 派生组不进面板顶层，地区再多也不增加顶层行数。
+ * 门槛守卫：单节点地区不派生（外层 fallback 直接兜住）；仅一个地区时不派生
+ *（外层与派生组成员集相同，包装层无增益，家宽优选平铺即可）；需家宽池已启用且非空。
+ */
+function deriveRegionResidentialGroups(finalGroups, buckets, regionNames, residentialPool, userConfig, testURL, testInterval) {
+  if (!residentialPool || !userConfig.enableRegionResidential) return;
+  const resiRegionMap = buckets.resiRegionMap || {};
+  const populatedResiRegionCount = Object.values(resiRegionMap)
+    .filter(nodes => Array.isArray(nodes) && nodes.length > 0).length;
+  if (populatedResiRegionCount < 2) return;
+  const resiDerivedNames = [];
+  Object.entries(resiRegionMap).forEach(([key, nodes]) => {
+    if (!Array.isArray(nodes) || nodes.length < 2) return;
+    const suffix = key === 'other' ? '其它' : (regionNames[key] || key).replace(/节点$/, '');
+    const derivedName = `家宽 (${suffix})`;
+    resiDerivedNames.push(derivedName);
+    finalGroups.push({
+      name: derivedName,
+      type: 'fallback',
+      url: testURL,
+      interval: testInterval,
+      lazy: true,
+      proxies: dedupe(nodes),
+      hidden: true
+    });
+  });
+  if (resiDerivedNames.length > 0) {
+    const resiGroup = finalGroups.find(g => g.name === POOL_NAMES.residential);
+    if (resiGroup && Array.isArray(resiGroup.proxies)) {
+      resiGroup.proxies.unshift(...resiDerivedNames);
+    }
+  }
+}
+
+/**
+ * 地区轮询负载均衡派生（enableRegionRoundRobin）：成员 = 地区桶 ∩ 低倍率桶，
+ * 与哈希派生同口径（成员 < 2 的地区跳过派生）；派生组为隐藏 load-balance 组，
+ * 名字登记进 regionRrNamesById 供下载策略与地区组头部引用。
+ */
+function deriveRegionRoundRobin(buckets, regionNames, userConfig, testURL, testInterval) {
+  const regionRrNamesById = {};
+  const regionRrGroupsById = {};
+  if (!userConfig.enableRegionRoundRobin) return { regionRrNamesById, regionRrGroupsById };
+  const lowMultiSet = new Set(buckets.lowMulti);
+  const rrPrefix = groupName(GROUP_KEYS.roundRobin);
+  Object.entries(regionNames).forEach(([id, name]) => {
+    const regionNodes = buckets[id];
+    if (!regionNodes || regionNodes.length === 0) return;
+    const rrMembers = dedupe(regionNodes.filter(n => lowMultiSet.has(n)));
+    if (rrMembers.length < 2) return;
+    const cleanRegionName = name.replace(/节点$/, '');
+    const rrName = `${rrPrefix} (${cleanRegionName})`;
+    regionRrNamesById[id] = rrName;
+    regionRrGroupsById[id] = {
+      name: rrName,
+      type: 'load-balance',
+      strategy: 'round-robin',
+      url: testURL,
+      interval: testInterval,
+      lazy: true,
+      proxies: rrMembers,
+      hidden: true
+    };
+  });
+  return { regionRrNamesById, regionRrGroupsById };
+}
+
+/**
+ * 地区组建装与哈希负载均衡派生：开启 enableRegionHashLB 且成员 > 1 的地区
+ * 先生成隐藏哈希负载均衡组，轮询派生组（若有）随后，地区组成员头部引用两个派生组。
+ * 内部一律使用纯净中文名，Emoji 徽标由展示层 (presentation) 在终末统一渲染，
+ * 避免硬编码 ⚖️/🔄 在 groupIconMode: "icon" 下无法剥离。
+ */
+function buildRegionAndLoadBalanceGroups(buckets, regionNames, regionRrGroupsById, regionRrNamesById, userConfig, buildRegionGroup, testURL, testInterval) {
+  const groups = [];
+  Object.entries(regionNames).forEach(([id, name]) => {
+    const regionNodes = buckets[id];
+    if (regionNodes && regionNodes.length > 0) {
+      const cleanRegionName = name.replace(/节点$/, '');
+      const hashGroupName = (userConfig.enableRegionHashLB && regionNodes.length > 1)
+        ? `负载均衡-哈希 (${cleanRegionName})`
+        : null;
+      if (hashGroupName) {
+        groups.push({
+          name: hashGroupName,
+          type: 'load-balance',
+          strategy: 'consistent-hashing',
+          url: testURL,
+          interval: testInterval,
+          lazy: true,
+          proxies: dedupe(regionNodes),
+          hidden: true
+        });
+      }
+      const rrGroup = regionRrGroupsById[id];
+      if (rrGroup) groups.push(rrGroup);
+      groups.push(buildRegionGroup(id, name, [hashGroupName, regionRrNamesById[id], ...regionNodes].filter(Boolean)));
+    }
+  });
+  return groups;
+}
+
+/** 节点专属策略组注入：把带 groupTags 声明的节点插入目标定制组头部，目标组不存在时动态创建 */
+function injectGroupTagNodes(classifiedNodes, finalGroups) {
+  classifiedNodes.forEach(item => {
+    if (item.skip || item.isInfo) return;
+    const groupTags = item.groupTags || getTrustedProxyMetadata(item.proxy, 'groupTags');
+    if (!Array.isArray(groupTags) || groupTags.length === 0) return;
+    const nodeName = item.proxy?.name || item.rawName;
+
+    for (const rawTarget of groupTags) {
+      if (!rawTarget || typeof rawTarget !== 'string') continue;
+      const tName = rawTarget.trim();
+      const group = resolveTargetGroup(finalGroups, tName);
+      if (group && Array.isArray(group.proxies)) {
+        if (!group.proxies.includes(nodeName)) {
+          group.proxies.unshift(nodeName);
+        }
+      } else if (!group) {
+        // 若目标组不存在，动态自动创建新策略组（名称剥离图标前缀，维持纯名称基线）
+        finalGroups.push(buildSelect(stripGroupDecoration(tName), [nodeName, 'DIRECT']));
+      }
+    }
+  });
+}
+
+/** 🏠 家宽节点注入：将指定地区的家宽节点追加到目标应用组（家宽池已打开时才生效） */
+function injectResidentialNodes(userConfig, residentialPool, buckets, finalGroups) {
+  if (!residentialPool || !userConfig.residentialNodeGroups) return;
+  const resiGroups = userConfig.residentialNodeGroups;
+  const allResiNodes = buckets[residentialPool.bucket] || [];
+  const resiRegionMap = buckets.resiRegionMap || {};
+  for (const [regionKey, targetGroups] of Object.entries(resiGroups)) {
+    if (!regionKey || !Array.isArray(targetGroups)) continue;
+    let nodesToInject = allResiNodes;
+    if (regionKey !== 'all') {
+      nodesToInject = resiRegionMap[regionKey] || [];
+    }
+    if (nodesToInject.length === 0) continue;
+    for (const targetName of targetGroups) {
+      const group = resolveTargetGroup(finalGroups, targetName);
+      if (group && group.proxies) {
+        const existing = new Set(group.proxies);
+        nodesToInject.forEach(n => { if (!existing.has(n)) group.proxies.push(n); });
+      }
+    }
+  }
+}
+
+/** 声明式 groups 求值结果写入激活摘要；增量来源取自求值记录本身，不按声明下标回查（非法声明被跳过时下标必然错位） */
+function traceDeclaredGroups(trace, evaluated) {
+  if (!trace) return;
+  for (const { decl, group } of evaluated) {
+    const members = Array.isArray(group.proxies) ? group.proxies.length : 0;
+    const prependCount = Array.isArray(decl.prepend) ? decl.prepend.length : 0;
+    const appendCount = Array.isArray(decl.append) ? decl.append.length : 0;
+    const injection = (prependCount > 0 || appendCount > 0)
+      ? `；成员增量：头部声明 ${prependCount} 项 / 尾部声明 ${appendCount} 项`
+      : '';
+    trace.add({
+      kind: 'group',
+      id: group.name,
+      status: members > 0 ? 'active' : 'empty',
+      code: members > 0 ? 'declared' : 'no-members',
+      members,
+      detail: (members > 0 ? 'groups 显式声明' : 'groups 显式声明，但当前配方未匹配到任何成员') + injection
+    });
+  }
+}
+
+/**
  * 构建完整的策略组拓扑
  * @param {object} params
  * @param {Array<object>} params.classifiedNodes 已打标的节点列表
@@ -270,116 +651,11 @@ function buildProxyTopology({
   });
 
   // 2. 节点路由入桶
-  classifiedNodes.forEach(item => {
-    if (item.skip) return;
-    const finalName = item.proxy?.name || item.rawName;
-
-    if (item.isInfo) {
-      addToBucket(buckets.info, finalName);
-      return;
-    }
-
-    if (item.isSpecial) {
-      addToBucket(buckets.special, finalName);
-      return;
-    }
-
-    // 2.2 节点专属策略组声明 (保持现有语义：groupTags 专用于目标定制组，不随大流进入常规地区桶与主力标准池)
-    const groupTags = item.groupTags || getTrustedProxyMetadata(item.proxy, 'groupTags');
-    const hasGroupTags = Array.isArray(groupTags) && groupTags.length > 0;
-    if (hasGroupTags) {
-      return;
-    }
-
-    // 2.3 业务特征池与专用池并行分发 (多维事实保留，不互相截断)
-    // 🌟 将节点加入其命中的通用业务特征池 (AI, 流媒体, 游戏等)；跳过由专用分支独立维护的桶，避免重复入桶
-    (item.featurePools || []).forEach(p => {
-      if (DEDICATED_FEATURE_POOLS.has(p)) return;
-      if (!buckets[p]) buckets[p] = [];
-      addToBucket(buckets[p], finalName);
-    });
-
-    // 2.3.1 节点池分发：一份节点可以同时属于多个池（池只描述身份，不互相截断）
-    const matchedPools = poolMatchers.filter(matcher => matcher.test(item));
-    matchedPools.forEach(({ def }) => {
-      if (!buckets[def.bucket]) buckets[def.bucket] = [];
-      addToBucket(buckets[def.bucket], finalName);
-    });
-
-    // 家宽池按地区记录，供 residentialNodeGroups 注入使用
-    if (matchedPools.some(({ def }) => def.name === POOL_NAMES.residential)) {
-      const resiKey = item.regionInfo?.id || 'other';
-      if (!buckets.resiRegionMap[resiKey]) buckets.resiRegionMap[resiKey] = [];
-      addToBucket(buckets.resiRegionMap[resiKey], finalName);
-    }
-
-    // 2.4 主力地区组与全量标准池门禁判定 (Main Region & AllStandard Gating)
-    if (item.isUnknownRegion) {
-      addToBucket(buckets.unknown, finalName);
-      return;
-    }
-
-    // 隔离门禁：命中隔离池的成员从主力地区桶与全量标准池中剔除（池桶里仍然保留）
-    if (matchedPools.some(({ def }) => def.isolate)) {
-      return;
-    }
-
-    // 2.5 正常合格进入大区桶与主力标准池
-    const rKey = item.regionInfo
-      ? (item.regionInfo.id || regionDefs.find(r => r.name === item.regionInfo.name)?.id || 'other')
-      : 'other';
-    if (!buckets[rKey]) buckets[rKey] = [];
-    addToBucket(buckets[rKey], finalName);
-
-    if (rKey !== 'cn') {
-      addToBucket(buckets.allStandard, finalName);
-    }
-  });
+  routeNodesToBuckets(classifiedNodes, buckets, poolMatchers, regionDefs);
 
   // 3. 处理小众地区与大洲折叠
-  const defaultCoreList = FIELDS_BY_KEY.coreRegions ? FIELDS_BY_KEY.coreRegions.default : ['cn', 'hk', 'tw', 'jp', 'kr', 'sg', 'us'];
-  const rawCoreList = Array.isArray(userConfig.coreRegions) ? userConfig.coreRegions : defaultCoreList;
-  const coreRegionIds = new Set(rawCoreList.map(k => String(k).toLowerCase()));
-
-  const regionNames = {};
-
-  // 先把已登记的地区元数据录入可用映射表，供下游 AI 偏好组等引用解析
-  regionDefs.forEach(r => {
-    regionNames[r.id] = r.groupName;
-  });
-  CONTINENT_DEFS.forEach(c => {
-    regionNames[c.id] = c.groupName;
-  });
-
-  const threshold = userConfig.minorNodeThreshold ?? 3;
-
-  regionDefs.forEach(r => {
-    const isCore = coreRegionIds.has(r.id.toLowerCase()) || coreRegionIds.has(r.name.toLowerCase());
-    const nodes = buckets[r.id];
-    if (nodes && nodes.length > 0) {
-      if (isCore || nodes.length >= threshold) {
-        // 主力免折叠大区或节点数达到阈值：保持独立建组
-      } else {
-        // 小众地区节点折叠进大洲组或 other
-        const targetContinent = r.foldGroup || r.group || 'other';
-        if (!buckets[targetContinent]) buckets[targetContinent] = [];
-        buckets[targetContinent].push(...nodes);
-        buckets[r.id] = [];
-      }
-    }
-  });
-
-  // 处理大洲折叠
-  CONTINENT_DEFS.forEach(continent => {
-    const isCore = coreRegionIds.has(continent.id.toLowerCase());
-    const nodes = buckets[continent.id];
-    if (nodes && nodes.length > 0) {
-      if (!isCore && nodes.length < threshold) {
-        buckets.other.push(...nodes);
-        buckets[continent.id] = [];
-      }
-    }
-  });
+  const regionNames = buildRegionNameMap(regionDefs);
+  foldMinorRegions(buckets, regionDefs, userConfig);
 
   // 4. 构建策略组
   const activeRegionGroups = Object.keys(regionNames)
@@ -387,37 +663,7 @@ function buildProxyTopology({
     .map(k => regionNames[k]);
   if (buckets.other?.length > 0) activeRegionGroups.push(groupName(GROUP_KEYS.other));
 
-  if (logger && typeof logger.debug === 'function') {
-    Object.keys(regionNames).forEach(k => {
-      const gName = regionNames[k];
-      const list = buckets[k] || [];
-      if (list.length > 0) {
-        const rDef = regionDefs.find(r => r.id === k) || CONTINENT_DEFS.find(c => c.id === k);
-        const iconPrefix = rDef?.icon ? `${rDef.icon} ` : '';
-        const lowMultiCount = list.filter(name => {
-          const item = classifiedNodes.find(n => (n.proxy?.name || n.rawName) === name);
-          return item?.attrs?.isLowMulti;
-        }).length;
-        const mainCount = list.length - lowMultiCount;
-        const detailParts = [`主力: ${mainCount}`];
-        if (lowMultiCount > 0) detailParts.push(`低倍率: ${lowMultiCount}`);
-        logger.debug(`📦 [${iconPrefix}${gName}] 汇入 ${list.length} 个节点（${detailParts.join(' · ')}）`);
-      }
-    });
-
-    if (buckets.other?.length > 0) {
-      logger.debug(`📦 [🌐 ${groupName(GROUP_KEYS.other)}] 汇入 ${buckets.other.length} 个节点`);
-    }
-    if (buckets.special?.length > 0) {
-      logger.debug(`📦 [📌 特殊节点] 汇入 ${buckets.special.length} 个节点`);
-    }
-    poolDefs.forEach(def => {
-      const members = buckets[def.bucket] || [];
-      if (members.length > 0) {
-        logger.debug(`📦 [节点池 ${def.name}] 汇入 ${members.length} 个节点`);
-      }
-    });
-  }
+  logBucketComposition(buckets, regionNames, regionDefs, poolDefs, classifiedNodes, logger);
 
   // 池的建组条件：`always` 池直接物化；`onDemand` 池要等某条分流规则把它当目标（引用即激活）
   const isPoolMaterialized = def => def.group === 'always' || referencedTargets.has(def.name);
@@ -432,50 +678,7 @@ function buildProxyTopology({
   const experimentalPool = activePool(POOL_NAMES.experimental);
 
   // 池状态逐条写入激活摘要：未启用 / 按需未引用 / 已启用但为空 / 已建组，四态都不得静默
-  if (trace) {
-    const activePoolNames = new Set(poolDefs.map(def => def.name));
-    for (const def of BUILTIN_POOL_DEFS) {
-      if (activePoolNames.has(def.name)) continue;
-      trace.add({
-        kind: 'pool',
-        id: def.name,
-        status: 'skipped',
-        code: def.gated === true ? 'gated' : 'not-enabled',
-        detail: def.gated === true
-          ? '未启用（需 enableIsolation: true）'
-          : '未启用（当前配置未包含该池）'
-      });
-    }
-    for (const def of poolDefs) {
-      const members = poolMembers(def).length;
-      if (!isPoolMaterialized(def)) {
-        trace.add({
-          kind: 'pool',
-          id: def.name,
-          status: 'skipped',
-          code: 'not-referenced',
-          detail: '按需池：未被分流目标或组声明引用，未建组'
-        });
-      } else if (members === 0) {
-        trace.add({
-          kind: 'pool',
-          id: def.name,
-          status: 'empty',
-          code: 'no-members',
-          detail: '已启用但暂无成员，未建组'
-        });
-      } else {
-        trace.add({
-          kind: 'pool',
-          id: def.name,
-          status: 'active',
-          code: 'materialized',
-          members,
-          detail: def.group === 'always' ? '恒在池：已建组' : '按需池：被引用后建组'
-        });
-      }
-    }
-  }
+  tracePoolMaterialization(trace, poolDefs, buckets, isPoolMaterialized, poolMembers);
 
   const resiPrefix = residentialPool ? [POOL_NAMES.residential] : [];
   const proxyTarget = DEFAULT_MODE_MAP[userConfig.defaultProxyMode] || groupName(GROUP_KEYS.auto);
@@ -616,39 +819,7 @@ function buildProxyTopology({
 
   // 🏠 家宽按地区派生（enableRegionResidential）：为每个有 ≥2 家宽节点的地区生成隐藏 fallback 组，
   // 并插入家宽优选组 proxies 头部（家宽优选成为目录组：点开先选地区再落节点）。
-  // 双层 fallback 形成自动兜底链：地区内节点挂自动挪、地区恢复自动归位；
-  // 派生组不进面板顶层，地区再多也不增加顶层行数。
-  // 门槛守卫：单节点地区不派生（外层 fallback 直接兜住）；仅一个地区时不派生
-  //（外层与派生组成员集相同，包装层无增益，家宽优选平铺即可）；需家宽池已启用且非空。
-  if (residentialPool && userConfig.enableRegionResidential) {
-    const resiRegionMap = buckets.resiRegionMap || {};
-    const populatedResiRegionCount = Object.values(resiRegionMap)
-      .filter(nodes => Array.isArray(nodes) && nodes.length > 0).length;
-    if (populatedResiRegionCount >= 2) {
-      const resiDerivedNames = [];
-      Object.entries(resiRegionMap).forEach(([key, nodes]) => {
-        if (!Array.isArray(nodes) || nodes.length < 2) return;
-        const suffix = key === 'other' ? '其它' : (regionNames[key] || key).replace(/节点$/, '');
-        const derivedName = `家宽 (${suffix})`;
-        resiDerivedNames.push(derivedName);
-        finalGroups.push({
-          name: derivedName,
-          type: 'fallback',
-          url: testURL,
-          interval: testInterval,
-          lazy: true,
-          proxies: dedupe(nodes),
-          hidden: true
-        });
-      });
-      if (resiDerivedNames.length > 0) {
-        const resiGroup = finalGroups.find(g => g.name === POOL_NAMES.residential);
-        if (resiGroup && Array.isArray(resiGroup.proxies)) {
-          resiGroup.proxies.unshift(...resiDerivedNames);
-        }
-      }
-    }
-  }
+  deriveRegionResidentialGroups(finalGroups, buckets, regionNames, residentialPool, userConfig, testURL, testInterval);
 
   // 汇集全量节点池成员字典，供 DSL 中的 @pool:<池名> 统一展开
   const allPoolMembers = {};
@@ -656,72 +827,34 @@ function buildProxyTopology({
     allPoolMembers[def.name] = poolMembers(def);
   });
 
+  // 拓扑求值上下文：骨架组 / 下载组 / 自定义 groups 三处求值共用同一份参数，
+  // 新增 context 字段只需改这一处。existingGroups 传的是数组引用，
+  // 每次求值时读取的是当时的组列表，与逐处传参的时序语义一致。
+  const topologyContext = {
+    ...engineContext,
+    poolMembers: allPoolMembers,
+    existingGroups: finalGroups,
+    logger
+  };
   // 方向语义骨架组：成员顺序写在各方向的数据声明里（data/catalog/groups.js），
   // 此处只按 trafficDirection 取对应变体并交给统一求值器，不再现场推导顺序。
   const assembleSkeleton = (def) => evaluateGroupDefinition(def, {
-    classifiedNodes,
-    buckets,
-    userConfig,
-    existingGroups: finalGroups,
+    ...topologyContext,
     groups: [],
-    activeRegionGroups,
-    regionNames,
-    standardOptions,
-    residentialGroup: resiPrefix,
-    domesticGroup: engineContext.domesticGroup,
-    nonCnRegions: engineContext.nonCnRegions,
-    poolMembers: allPoolMembers,
     cnCoreGroups: CN_CORE_PROXY_GROUPS.filter(name => activeRegionGroups.includes(name)),
-    downloadGroup: isReferenced(GROUP_KEYS.download) ? [groupName(GROUP_KEYS.download)] : [],
-    logger
+    downloadGroup: isReferenced(GROUP_KEYS.download) ? [groupName(GROUP_KEYS.download)] : []
   });
 
   // 地区轮询负载均衡预计算（enableRegionRoundRobin 派生）：成员 = 地区桶 ∩ 低倍率桶，
-  // 与哈希派生同口径（成员 < 2 的地区跳过派生）；派生组插入地区组头部，
   // 下载策略装配时在全局轮询组之后追加派生组名，支持下载定向到特定地区。
-  const lowMultiSet = new Set(buckets.lowMulti);
-  const regionRrNamesById = {};
-  const regionRrGroupsById = {};
-  const rrPrefix = groupName(GROUP_KEYS.roundRobin);
-  if (userConfig.enableRegionRoundRobin) {
-    Object.entries(regionNames).forEach(([id, name]) => {
-      const regionNodes = buckets[id];
-      if (!regionNodes || regionNodes.length === 0) return;
-      const rrMembers = dedupe(regionNodes.filter(n => lowMultiSet.has(n)));
-      if (rrMembers.length < 2) return;
-      const cleanRegionName = name.replace(/节点$/, '');
-      const rrName = `${rrPrefix} (${cleanRegionName})`;
-      regionRrNamesById[id] = rrName;
-      regionRrGroupsById[id] = {
-        name: rrName,
-        type: 'load-balance',
-        strategy: 'round-robin',
-        url: testURL,
-        interval: testInterval,
-        lazy: true,
-        proxies: rrMembers,
-        hidden: true
-      };
-    });
-  }
+  const { regionRrNamesById, regionRrGroupsById } = deriveRegionRoundRobin(buckets, regionNames, userConfig, testURL, testInterval);
 
   // 下载相关组（下载策略 / 负载均衡-轮询）：出厂声明在 data/catalog/groups.js，
   // 下载策略被规则引用时装配；轮询组由低倍率成员裁剪决定是否保留（空组由 prune 剪除）。
   if (isReferenced(GROUP_KEYS.download)) {
     const { evaluatedGroups } = evaluateCustomTopology({
-      groups: DOWNLOAD_GROUPS,
-      existingGroups: finalGroups,
-      classifiedNodes,
-      buckets,
-      userConfig,
-      standardOptions,
-      residentialGroup: resiPrefix,
-      activeRegionGroups,
-      regionNames,
-      nonCnRegions: engineContext.nonCnRegions,
-      domesticGroup: engineContext.domesticGroup,
-      poolMembers: allPoolMembers,
-      logger
+      ...topologyContext,
+      groups: DOWNLOAD_GROUPS
     });
     // 地区轮询派生名插入下载策略：紧跟全局轮询组之后（找不到轮询组时追加尾部兜底）
     const rrNames = Object.values(regionRrNamesById);
@@ -767,32 +900,9 @@ function buildProxyTopology({
   if (finalGroup) finalGroups.push(finalGroup);
 
   // 地区组与哈希/轮询负载均衡派生
-  Object.entries(regionNames).forEach(([id, name]) => {
-    const regionNodes = buckets[id];
-    if (regionNodes && regionNodes.length > 0) {
-      // 内部一律使用纯净中文名，Emoji 徽标由展示层 (presentation) 在终末统一渲染，
-      // 避免硬编码 ⚖️/🔄 在 groupIconMode: "icon" 下无法剥离
-      const cleanRegionName = name.replace(/节点$/, '');
-      const hashGroupName = (userConfig.enableRegionHashLB && regionNodes.length > 1)
-        ? `负载均衡-哈希 (${cleanRegionName})`
-        : null;
-      if (hashGroupName) {
-        finalGroups.push({
-          name: hashGroupName,
-          type: 'load-balance',
-          strategy: 'consistent-hashing',
-          url: testURL,
-          interval: testInterval,
-          lazy: true,
-          proxies: dedupe(regionNodes),
-          hidden: true
-        });
-      }
-      const rrGroup = regionRrGroupsById[id];
-      if (rrGroup) finalGroups.push(rrGroup);
-      finalGroups.push(buildRegionGroup(id, name, [hashGroupName, regionRrNamesById[id], ...regionNodes].filter(Boolean)));
-    }
-  });
+  finalGroups.push(...buildRegionAndLoadBalanceGroups(
+    buckets, regionNames, regionRrGroupsById, regionRrNamesById, userConfig, buildRegionGroup, testURL, testInterval
+  ));
 
   finalGroups.push(
     buildSelect(groupName(GROUP_KEYS.other), buckets.other),
@@ -803,39 +913,10 @@ function buildProxyTopology({
   if (Array.isArray(userConfig.groups) && userConfig.groups.length > 0) {
     const activeDecls = filterGroupsByDirection(userConfig.groups, direction);
     const { evaluated, evaluatedGroups } = evaluateCustomTopology({
-      groups: activeDecls,
-      existingGroups: finalGroups,
-      classifiedNodes,
-      buckets,
-      userConfig,
-      standardOptions,
-      residentialGroup: resiPrefix,
-      activeRegionGroups,
-      regionNames,
-      nonCnRegions: engineContext.nonCnRegions,
-      domesticGroup: engineContext.domesticGroup,
-      poolMembers: allPoolMembers,
-      logger
+      ...topologyContext,
+      groups: activeDecls
     });
-    if (trace) {
-      // 增量来源取自求值记录本身，不按声明下标回查（非法声明被跳过时下标必然错位）
-      for (const { decl, group } of evaluated) {
-        const members = Array.isArray(group.proxies) ? group.proxies.length : 0;
-        const prependCount = Array.isArray(decl.prepend) ? decl.prepend.length : 0;
-        const appendCount = Array.isArray(decl.append) ? decl.append.length : 0;
-        const injection = (prependCount > 0 || appendCount > 0)
-          ? `；成员增量：头部声明 ${prependCount} 项 / 尾部声明 ${appendCount} 项`
-          : '';
-        trace.add({
-          kind: 'group',
-          id: group.name,
-          status: members > 0 ? 'active' : 'empty',
-          code: members > 0 ? 'declared' : 'no-members',
-          members,
-          detail: (members > 0 ? 'groups 显式声明' : 'groups 显式声明，但当前配方未匹配到任何成员') + injection
-        });
-      }
-    }
+    traceDeclaredGroups(trace, evaluated);
     for (const eg of evaluatedGroups) {
       const idx = finalGroups.findIndex(g => stripGroupDecoration(g.name).toLowerCase() === stripGroupDecoration(eg.name).toLowerCase());
       if (idx !== -1) {
@@ -857,48 +938,10 @@ function buildProxyTopology({
   }
 
   // 节点专属策略组注入 (来自 subscriptions 中的 groups 声明)
-  classifiedNodes.forEach(item => {
-    if (item.skip || item.isInfo) return;
-    const groupTags = item.groupTags || getTrustedProxyMetadata(item.proxy, 'groupTags');
-    if (!Array.isArray(groupTags) || groupTags.length === 0) return;
-    const nodeName = item.proxy?.name || item.rawName;
-
-    for (const rawTarget of groupTags) {
-      if (!rawTarget || typeof rawTarget !== 'string') continue;
-      const tName = rawTarget.trim();
-      const group = resolveTargetGroup(finalGroups, tName);
-      if (group && Array.isArray(group.proxies)) {
-        if (!group.proxies.includes(nodeName)) {
-          group.proxies.unshift(nodeName);
-        }
-      } else if (!group) {
-        // 若目标组不存在，动态自动创建新策略组（名称剥离图标前缀，维持纯名称基线）
-        finalGroups.push(buildSelect(stripGroupDecoration(tName), [nodeName, 'DIRECT']));
-      }
-    }
-  });
+  injectGroupTagNodes(classifiedNodes, finalGroups);
 
   // 🏠 家宽节点注入：将指定地区的家宽节点追加到目标应用组（家宽池已打开时才生效）
-  if (residentialPool && userConfig.residentialNodeGroups) {
-    const resiGroups = userConfig.residentialNodeGroups;
-    const allResiNodes = poolMembers(residentialPool);
-    const resiRegionMap = buckets.resiRegionMap || {};
-    for (const [regionKey, targetGroups] of Object.entries(resiGroups)) {
-      if (!regionKey || !Array.isArray(targetGroups)) continue;
-      let nodesToInject = allResiNodes;
-      if (regionKey !== 'all') {
-        nodesToInject = resiRegionMap[regionKey] || [];
-      }
-      if (nodesToInject.length === 0) continue;
-      for (const targetName of targetGroups) {
-        const group = resolveTargetGroup(finalGroups, targetName);
-        if (group && group.proxies) {
-          const existing = new Set(group.proxies);
-          nodesToInject.forEach(n => { if (!existing.has(n)) group.proxies.push(n); });
-        }
-      }
-    }
-  }
+  injectResidentialNodes(userConfig, residentialPool, buckets, finalGroups);
 
   return {
     proxyGroups: finalGroups,
