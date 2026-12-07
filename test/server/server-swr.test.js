@@ -419,9 +419,15 @@ subscriptions:
       const { server } = await startTestServer({ configPath: configFile, logger: captureLogger });
 
       try {
-        await new Promise(r => setTimeout(r, 200));
+        // 预热是异步任务，完成时刻随负载浮动：轮询等待完成日志出现（上限 5s）再断言，替代固定 200ms 睡眠
+        let combinedLog = '';
+        const warmupDeadline = Date.now() + 5000;
+        while (Date.now() < warmupDeadline) {
+          combinedLog = logs.join('\n');
+          if (combinedLog.includes('订阅快照预热完成，但部分订阅不可用')) break;
+          await new Promise(r => setTimeout(r, 50));
+        }
 
-        const combinedLog = logs.join('\n');
         assert.ok(!combinedLog.includes('初始缓存预热完成'), '未成功发布时严禁声称预热完成');
         assert.match(combinedLog, /订阅快照预热完成，但部分订阅不可用/, '预热失败订阅应如实报告部分不可用');
       } finally {

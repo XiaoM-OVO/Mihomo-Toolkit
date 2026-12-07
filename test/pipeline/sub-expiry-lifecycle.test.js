@@ -485,12 +485,15 @@ proxies:
       const rStale = await buildProfile(cfg, { mode: 'config' });
       assert.ok(rStale.yamlStr.includes('香港'), '当前 stale 请求秒级拿到响应');
 
-      // 等待后台 Revalidate 完成
-      await new Promise(r => setTimeout(r, 60));
-
       // 4. 重点验证：后台检测到 401 终态失效后，必须淘汰 ProfileCache！
-      // 接下来新来的普通请求（非强制刷新），不能再拿到包含香港 01 的旧节点！
-      const rAfter = await buildProfile(cfg, { mode: 'config' });
+      // 后台 Revalidate 的完成时刻随负载浮动，固定 60ms 睡眠在高负载下会抖动，
+      // 改为带截止时间的轮询：淘汰未生效期间每次请求都会触发后台回源尝试，一旦生效即返回。
+      let rAfter = await buildProfile(cfg, { mode: 'config' });
+      const evictDeadline = Date.now() + 5000;
+      while (rAfter.yamlStr.includes('香港') && Date.now() < evictDeadline) {
+        await new Promise(r => setTimeout(r, 50));
+        rAfter = await buildProfile(cfg, { mode: 'config' });
+      }
       assert.ok(!rAfter.yamlStr.includes('香港'), '终态失效后，后续普通请求不得继续命中旧缓存');
     } finally {
       restoreFetch();
