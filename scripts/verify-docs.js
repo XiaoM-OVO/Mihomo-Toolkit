@@ -19,9 +19,9 @@ const srcFiles = walk(SRC).filter(file => file.endsWith('.js'));
 const errors = [];
 
 const read = name => fs.readFileSync(path.join(ROOT, name), 'utf8');
-const arch = read('ARCHITECTURE.md');
+const arch = read('docs/ARCHITECTURE.md');
 const readme = read('README.md');
-const defaults = read('DEFAULTS.md');
+const defaults = read('docs/DEFAULTS.md');
 
 // 1. ARCHITECTURE.md 的层级数声明
 const archMatch = arch.match(/划分为\s*(\d+)\s*(?:个)?层(?:级)?/);
@@ -55,9 +55,10 @@ if (!countMatch) {
 
 // 5. README 的 CLI 参数速查必须覆盖 cli.js 的全部选项
 const cliSource = read('src/targets/cli.js');
+const cliDoc = readme;
 for (const optionLine of cliSource.split('\n').filter(line => line.includes('.option('))) {
   for (const flag of optionLine.match(/--[a-z][a-z-]*/g) || []) {
-    if (!readme.includes(flag)) {
+    if (!cliDoc.includes(flag)) {
       errors.push(`README.md 命令行参数缺少 ${flag}`);
     }
   }
@@ -81,7 +82,7 @@ for (const [label, actual] of baseline) {
 
 // 7. 契约文档与历史记录中的相对链接必须真实存在
 const mdFiles = [
-  'README.md', 'ARCHITECTURE.md', 'CONFIGURATION.md', 'DEFAULTS.md', 'NAMING_GRAMMAR.md', 'ROADMAP.md',
+  'README.md', 'CHANGELOG.md',
   ...walk(path.join(ROOT, 'docs'))
     .filter(file => file.endsWith('.md') && !file.endsWith('changelog-legacy.md'))
     .map(file => path.relative(ROOT, file))

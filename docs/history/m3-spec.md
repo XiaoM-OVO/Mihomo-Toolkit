@@ -1,6 +1,6 @@
 # M3.B 策略组双范式分层收敛规格（已闭环）
 
-> 历史归档：M3 已于 v4.0.0-alpha 闭环，本文件保留 10.1–10.9 的完整设计与验收规格，仅供追溯；当前生效的用户面契约见 [CONFIGURATION.md](../../CONFIGURATION.md) 与 [DEFAULTS.md](../../DEFAULTS.md)。
+> 历史归档：M3 已于 v4.0.0-alpha 闭环，本文件保留 10.1–10.9 的完整设计与验收规格，仅供追溯；当前生效的用户面契约见 [CONFIGURATION.md](../CONFIGURATION.md) 与 [DEFAULTS.md](../DEFAULTS.md)。
 
 #### 🧩 M3.B 策略组双范式分层收敛设计（Phase B · 已实施）
 

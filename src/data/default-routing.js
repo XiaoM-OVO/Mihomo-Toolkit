@@ -12,7 +12,7 @@
  * 想要少一点分流就删掉对应条目；想只留一部分服务就用逐条 `{ service }` 取代整段预设。
  *
  * 设计约束：
- *   1. 顺序必须与 `DEFAULTS.md` 第三节的默认规则逐条等价
+ *   1. 顺序必须与 `docs/DEFAULTS.md` 第三节的默认规则逐条等价
  *      （由 `test/pipeline/routing-expansion.test.js` 守护）；
  *   2. 预设只引用分类注册表，不写死服务清单——新增服务仍然只改 `src/data/catalog/services/`；
  *   3. 默认值本身就是配置：觉得默认不合理，直接改这张表并按 docs/history/m3-spec.md 10.8 第 1 条
@@ -58,7 +58,7 @@ const PRESET_DEFINITIONS = Object.freeze({
 /**
  * 默认顺序：数组顺序即优先级。
  *
- * 默认取舍（与 DEFAULTS.md 一致）：
+ * 默认取舍（与 docs/DEFAULTS.md 一致）：
  *   - 广告只挂 `ad-block`（anti-ad 需要自己加 `{ service: 'anti-ad' }`）
  *   - 专项只挂 Telegram（Crypto / PayPal / WebRTC 要自己加）
  *   - 社交整段默认不挂（`{ preset: 'social' }` 或逐条 `{ service }` 自行开启）

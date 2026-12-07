@@ -11,7 +11,7 @@
 
 「 **自动清洗 · 物理去重 · 动态拓扑 · 容灾兜底** 」
 
-> 💡 **正式版 · `v4.0.0`**：统一内核与声明式策略 DSL 已冻结，Milestone 1–4 全部闭环，全量测试与 CI 覆盖 Node 22 / 24 / 26。变更记录见 [CHANGELOG.md](CHANGELOG.md)，演进规划见 [开发路线图 (ROADMAP.md)](ROADMAP.md)。
+> 💡 **正式版 · `v4.0.0`**：统一内核与声明式策略 DSL 已冻结，Milestone 1–4 全部闭环，全量测试与 CI 覆盖 Node 22 / 24 / 26。变更记录见 [CHANGELOG.md](CHANGELOG.md)，演进规划见 [开发路线图 (ROADMAP.md)](docs/ROADMAP.md)。
 >
 > 🧩 **与 3.x 单脚本线并列**：v4 是独立的 Node.js 进程（CLI / 常驻服务），与客户端内运行的 3.x 脚本**不是升级关系、无需迁移**；3.x 用户继续使用 [standalone/](standalone/) 下的脚本即可，两条线各自独立发版。
 >
@@ -279,11 +279,11 @@ HOST=0.0.0.0 PORT=8080 CONFIG_PATH=/path/to/my-config.yaml AUTH_TOKEN=your-token
 ## ⚙️ 配置详解 (`config.yaml`)
 
 > 📖 **需要更深入地了解各个参数？**  
-> 请查阅全新编写的 **[📘 配置全景字典与参数指南 (CONFIGURATION.md)](CONFIGURATION.md)**，涵盖 15 大分类、100+ 个参数的逐项破译、声明式策略组 DSL (`groups`) 与分流表 (`routing`) 的分工、DNS 依赖闭包 (`assetClosure`) 以及高可用容灾实战配方！
+> 请查阅全新编写的 **[📘 配置全景字典与参数指南 (CONFIGURATION.md)](docs/CONFIGURATION.md)**，涵盖 15 大分类、100+ 个参数的逐项破译、声明式策略组 DSL (`groups`) 与分流表 (`routing`) 的分工、DNS 依赖闭包 (`assetClosure`) 以及高可用容灾实战配方！
 
 系统采用**完全扁平化设计**，无需理解复杂的嵌套结构，所有核心参数均在根级声明。完整配置模板请参阅 [`config.example.yaml`](config.example.yaml)：
 
-> 下方示例中的未注释项是**推荐取值**，不等于字段默认值；字段默认值以 [CONFIGURATION.md](CONFIGURATION.md) 与 `src/data/field-registry.js` 为准。
+> 下方示例中的未注释项是**推荐取值**，不等于字段默认值；字段默认值以 [CONFIGURATION.md](docs/CONFIGURATION.md) 与 `src/data/field-registry.js` 为准。
 
 ```yaml
 # 1. 交付形态与输出
@@ -366,7 +366,7 @@ enableCoreOptimize: true         # 开启客户端指纹伪装与 TCP 并发优�
 4. **远程配置白名单收敛**（`src/core/security/remote-config.js`）：对 `?config=` 输入实施 fail-closed 白名单过滤，仅放行明确允许的安全字段，限制对宿主机资源的访问。
 5. **SSRF 与资源配额防御**（`src/io/ssrf.js` / `src/io/pinned-agent.js` / `src/io/fetcher.js` / `src/io/limits.js`）：包含私网网段拦截、直连建连期 IP Pinning、重定向逐跳复核、响应体流式限长与单次构建节点配额限制，缓解网络探测与资源消耗风险。
 
-> 📖 **进阶架构与威胁模型**：关于系统分层契约、安全沙箱算法及残余风险评估的完整技术推演，请参阅 [架构设计文档](ARCHITECTURE.md)。
+> 📖 **进阶架构与威胁模型**：关于系统分层契约、安全沙箱算法及残余风险评估的完整技术推演，请参阅 [架构设计文档](docs/ARCHITECTURE.md)。
 
 ---
 
@@ -385,7 +385,7 @@ enableCoreOptimize: true         # 开启客户端指纹伪装与 TCP 并发优�
 | **Layer 7: Data** | `src/data/` | 只读运行基础基线（字段注册表 SSOT、不可变安全基线、清洗规则词库） |
 | **Layer 8: Infra** | `src/infra/` | 基础设施无状态基元（IP/CIDR 校验、FQDN 判定、订阅元信息流量换算纯函数） |
 
-> 📖 **完整文件树与拓扑推演**：关于全仓 111 个源文件的详细物理映射、调用拓扑、算法机理及已知技术债务，请详阅 [架构设计文档](ARCHITECTURE.md)。
+> 📖 **完整文件树与拓扑推演**：关于全仓 111 个源文件的详细物理映射、调用拓扑、算法机理及已知技术债务，请详阅 [架构设计文档](docs/ARCHITECTURE.md)。
 
 ---
 
@@ -398,7 +398,7 @@ enableCoreOptimize: true         # 开启客户端指纹伪装与 TCP 并发优�
 - 🔵 **Milestone 3 (v4.0.0-alpha)**：已闭环 —— 声明式策略拓扑 DSL 收口（`groups` + `routing` 两表、方向限定）、配置解耦与直连建连期 IP Pinning；
 - 🟣 **Milestone 4 (v4.0-GA)**：已闭环 —— `v4.0.0` 正式发版、默认产物基线锁定、单文件脚本资产分发；两条版本线并列维护，不做迁移收编（不再扩展新功能面）。
 
-> 📋 **详细任务跟踪**：47 项审查排查出的技术债务明细见 [技术债务归档](docs/history/debt-resolved.md)，里程碑规划见 [开发路线图](ROADMAP.md)；历史决策与实施记录见 [docs/ 索引](docs/README.md)。
+> 📋 **详细任务跟踪**：47 项审查排查出的技术债务明细见 [技术债务归档](docs/history/debt-resolved.md)，里程碑规划见 [开发路线图](docs/ROADMAP.md)；历史决策与实施记录见 [docs/ 索引](docs/README.md)。
 
 ---
 

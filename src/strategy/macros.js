@@ -83,7 +83,7 @@ const MACRO_GROUPS = Object.freeze(
  * 可用宏清单文本（错误提示专用）
  *
  * 只列规范写法：别名与中文写法同样可用，全部列出会让报错淹没成一堵墙；
- * 完整别名与求值口径仍以 CONFIGURATION.md 的宏变量清单为准。
+ * 完整别名与求值口径仍以 docs/CONFIGURATION.md 的宏变量清单为准。
  * @returns {string}
  */
 function formatMacroHints() {

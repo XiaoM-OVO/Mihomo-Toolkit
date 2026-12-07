@@ -1,7 +1,7 @@
 # 节点命名语法
 
 > 本文描述「识别器能处理哪些命名结构」，不是节点清单，也不枚举具体机场名。
-> 可执行契约在 [test/core/name-grammar-matrix.test.js](test/core/name-grammar-matrix.test.js)：
+> 可执行契约在 [test/core/name-grammar-matrix.test.js](../test/core/name-grammar-matrix.test.js)：
 > 新增或调整识别语法时，必须同步补一条矩阵用例。
 
 ## 1. 识别目标
@@ -29,8 +29,8 @@
 6. **线路 / 特征 / 清洗**：提取线路与特征，`cleanName` 依次删除中转段、入口、倍率、技术线路词和噪声词。
 
 地区、入口、连接符、枢纽、倍率等正则的唯一产地是
-[name-grammar.js](src/data/name-grammar.js) 与 [cleaner-rules.js](src/data/cleaner-rules.js)；
-裁决逻辑在 [recognizer.js](src/core/recognizer.js)，字段组装在 [metadata.js](src/core/metadata.js)。
+[name-grammar.js](../src/data/name-grammar.js) 与 [cleaner-rules.js](../src/data/cleaner-rules.js)；
+裁决逻辑在 [recognizer.js](../src/core/recognizer.js)，字段组装在 [metadata.js](../src/core/metadata.js)。
 
 ## 3. 稳定结构形态
 
@@ -100,7 +100,7 @@
 
 ## 6. 更新约定
 
-1. 调整地区、入口、枢纽、连接符、线路或倍率词表时，先改 [name-grammar.js](src/data/name-grammar.js) / [cleaner-rules.js](src/data/cleaner-rules.js)。
-2. 在 [name-grammar-matrix.test.js](test/core/name-grammar-matrix.test.js) 中补一条对应结构形态的夹具。
+1. 调整地区、入口、枢纽、连接符、线路或倍率词表时，先改 [name-grammar.js](../src/data/name-grammar.js) / [cleaner-rules.js](../src/data/cleaner-rules.js)。
+2. 在 [name-grammar-matrix.test.js](../test/core/name-grammar-matrix.test.js) 中补一条对应结构形态的夹具。
 3. 运行 `npm run test:core`，确认矩阵与既有回归全部通过。
 4. 如果是**有意改变语义**，同一次提交里同时更新本文第 3、4、5 节，避免文档和实现各说各话。

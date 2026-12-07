@@ -1,6 +1,6 @@
 # 实现路径收敛记录（6 项全部闭环）
 
-> 历史归档：本组改进已在 M3 期间全部落地，保留「改了什么、结果如何」供追溯；当前架构契约见 [ARCHITECTURE.md](../../ARCHITECTURE.md)，路线图见 [ROADMAP.md](../../ROADMAP.md)。
+> 历史归档：本组改进已在 M3 期间全部落地，保留「改了什么、结果如何」供追溯；当前架构契约见 [ARCHITECTURE.md](../ARCHITECTURE.md)，路线图见 [ROADMAP.md](../ROADMAP.md)。
 
 ## 📌 候选改进：收敛实现路径（已全部落地）
 

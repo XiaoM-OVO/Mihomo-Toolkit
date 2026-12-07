@@ -1,6 +1,6 @@
 # M3 前期完成记录（Phase A / B 批次 1–4）
 
-> 已完成条目的过程明细，仅供追溯。其中 `customGroups`、组内 `rules`、六个服务清单字段等写法已在 10.12 DSL 收口中被删除或改名；当前写法以 [CONFIGURATION.md](../../CONFIGURATION.md) 为准，主线进展见 [ROADMAP.md](../../ROADMAP.md)。
+> 已完成条目的过程明细，仅供追溯。其中 `customGroups`、组内 `rules`、六个服务清单字段等写法已在 10.12 DSL 收口中被删除或改名；当前写法以 [CONFIGURATION.md](../CONFIGURATION.md) 为准，主线进展见 [ROADMAP.md](../ROADMAP.md)。
 
 - [x] **声明式策略拓扑与装配解耦 (Declarative Topology Engine)**：
   - [x] 破除双硬编码与强耦合：服务元数据归 `catalog.js`，装配规则归拓扑引擎，解决“修改策略组逻辑需改两处甚至改源码”的痛点；

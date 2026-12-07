@@ -604,7 +604,7 @@ function validateMemberTokenList(val, pathPrefix, field, allowEmpty = false) {
     if (token.startsWith('@') && !isKnownMacro(token)) {
       throw new Error(
         `${pathPrefix}.${field}[${idx}]：未知宏「${token}」，` +
-        `可用宏：${formatMacroHints()}（完整别名与含义见 CONFIGURATION.md）`
+        `可用宏：${formatMacroHints()}（完整别名与含义见 docs/CONFIGURATION.md）`
       );
     }
   });

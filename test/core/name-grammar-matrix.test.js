@@ -5,7 +5,7 @@
  *
  * 目的：清洗引擎、识别器或词表重构时，用一组有代表性的「结构形态」快速发现
  * 识别率回归。这里只放少量夹具，不复制生产环境的节点清单；完整格式说明见
- * 根目录 NAMING_GRAMMAR.md。
+ * docs/NAMING_GRAMMAR.md。
  */
 
 const { describe, it } = require('node:test');

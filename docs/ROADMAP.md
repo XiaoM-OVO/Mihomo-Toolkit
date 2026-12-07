@@ -64,7 +64,7 @@
 - ✅ **闭环结论**：Graceful Shutdown（连接全关 ∧ 任务排空）、DNS 并发上限 16、DoH 代理与双路竞速、`--dry-run`、`/healthz` 扩展、include 去 cwd 依赖、缓存代际原语 `src/io/generation.js`。
 - 🔒 **仍生效的约束**：停机必须等排空 + 连接全关；诊断模式绝不写盘；`--dry-run` 在上游全挂或 DNS 不变式违规时失败关闭，`--explain` 只呈现结论不阻断；代际超限抛错、不回绕。
 
-> 逐条验收项与实现细节见 [M1 / M2 完成记录](docs/history/milestones-v2-alpha-beta.md)。
+> 逐条验收项与实现细节见 [M1 / M2 完成记录](history/milestones-v2-alpha-beta.md)。
 
 ---
 
@@ -72,7 +72,7 @@
 > **阶段目标**：破除元数据与装配机制双硬编码耦合，实现数据驱动的声明式拓扑引擎。
 
 - ✅ **已完成**：声明式拓扑引擎、图标模型统一、服务编目纯声明化、策略组双范式收敛（Phase B 批次 1–4）。
-  早期实现中的 `customGroups`、组内 `rules`、服务清单字段等写法已被 10.12 收口取代，逐条明细见 [M3 前期完成记录](docs/history/m3-early-completions.md)。
+  早期实现中的 `customGroups`、组内 `rules`、服务清单字段等写法已被 10.12 收口取代，逐条明细见 [M3 前期完成记录](history/m3-early-completions.md)。
 
 - ✅ **安全进阶防御（已完成）**：
   - 直连拉取在建连阶段固定已校验 IP（`src/io/pinned-agent.js` 的 `connect.lookup`），消除请求前校验与建连解析之间的 DNS Rebinding (TOCTOU) 窗口。代理模式因解析发生在代理侧，本机无法固定 IP，残余风险保留并需由代理侧 ACL 兜底（见 `src/io/ssrf.js` 文件头）。
@@ -80,7 +80,7 @@
 
 #### 📦 M3.B 规格（已归档）
 
-M3.B 的设计不变量、两表 DSL 契约、迁移对照与验收标准（10.1–10.9）已随 M3 闭环归档，见 [M3.B 已闭环规格](docs/history/m3-spec.md)；10.10–10.19 的实施过程见 [M3.B 实施记录](docs/history/m3b-implementation.md)。当前用户面契约以 [CONFIGURATION.md](CONFIGURATION.md) / [DEFAULTS.md](DEFAULTS.md) 为准。
+M3.B 的设计不变量、两表 DSL 契约、迁移对照与验收标准（10.1–10.9）已随 M3 闭环归档，见 [M3.B 已闭环规格](history/m3-spec.md)；10.10–10.19 的实施过程见 [M3.B 实施记录](history/m3b-implementation.md)。当前用户面契约以 [CONFIGURATION.md](CONFIGURATION.md) / [DEFAULTS.md](DEFAULTS.md) 为准。
 
 
 ---
@@ -93,7 +93,7 @@ M3.B 的设计不变量、两表 DSL 契约、迁移对照与验收标准（10.1
 2. **发布验证**：
    - ✅ 锁定默认产物基线（`test/fixtures/default-output.golden.json`）；
    - ✅ CLI / HTTP 回归（931 个用例 / CI Node 22·24·26）与文档、配置契约核对（`verify:docs` / `verify:arch`）；
-   - ✅ 发布说明与变更记录见 [CHANGELOG.md](CHANGELOG.md)。
+   - ✅ 发布说明与变更记录见 [CHANGELOG.md](../CHANGELOG.md)。
    - ⛔ **不写迁移说明**：两者运行位置、输入输出、更新方式完全不同，不存在可迁移的配置；用户按需二选一即可（定位对照见 CHANGELOG 首节）。
 3. **已否决目标（不排期）**：
    - 本地离线 IP/ASN 标签库、Sub-Store 原生流水线适配已从 M4 移除：可行性不足且会扭曲决策方向与排期。
@@ -167,7 +167,7 @@ M3.B 的设计不变量、两表 DSL 契约、迁移对照与验收标准（10.1
 - **现状修正**：
   - `routing` 的 `@pool:` 已 fail-closed，并会列出可用内置池（`routing.js`）；
   - `@pool:` 不再被误报为「未知宏」，`matcher` 已放行、由求值期校验池存在性；
-  - `groups[].proxies` 与 `routing[].to` 的未知池已统一为装载期 fail-closed（见[实现路径收敛记录](docs/history/implementation-convergence.md)第 5 条）。
+  - `groups[].proxies` 与 `routing[].to` 的未知池已统一为装载期 fail-closed（见[实现路径收敛记录](history/implementation-convergence.md)第 5 条）。
 - **剩余缺口**：
   - ✅ **已闭环**：`routing` 的 `@pool:` 命中被门控的内置池时报「未启用」并直接给出开关（`enableIsolation: true`），真拼错才报「不存在」；
   - ✅ **已闭环**：两处未知宏报错内联规范宏清单（`formatMacroHints()`），完整别名与求值口径仍指向 CONFIGURATION.md；
@@ -197,7 +197,7 @@ M3.B 的设计不变量、两表 DSL 契约、迁移对照与验收标准（10.1
 
 ## 🗂️ 历史与明细
 
-- [实现路径收敛记录（6 项已闭环）](docs/history/implementation-convergence.md)
-- [M3.B 实施记录（10.10–10.19）](docs/history/m3b-implementation.md)
-- [v4 取代边界与命名谱系](docs/history/v4-boundary.md)
-- [技术债务归档（47 项已闭环）](docs/history/debt-resolved.md)
+- [实现路径收敛记录（6 项已闭环）](history/implementation-convergence.md)
+- [M3.B 实施记录（10.10–10.19）](history/m3b-implementation.md)
+- [v4 取代边界与命名谱系](history/v4-boundary.md)
+- [技术债务归档（47 项已闭环）](history/debt-resolved.md)

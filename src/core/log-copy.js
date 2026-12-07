@@ -2,7 +2,7 @@
  * 日志文案词表与行构造器
  *
  * 只收敛跨文件复用的状态词、图标与固定句式；带业务上下文的句子仍留在调用点。
- * 术语与图标口径以 ARCHITECTURE.md 第七节为准，改词只改这里。
+ * 术语与图标口径以 docs/ARCHITECTURE.md 第七节为准，改词只改这里。
  */
 
 const { formatDuration } = require('./logger');

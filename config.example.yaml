@@ -16,13 +16,13 @@
 #
 # 默认值与模板：
 #   • 注释掉的项 = 内置默认值，取消注释即可覆盖
-#   • 未注释项 = 模板推荐值，不等于字段默认值；字段默认值以 CONFIGURATION.md / field-registry.js 为准
+#   • 未注释项 = 模板推荐值，不等于字段默认值；字段默认值以 docs/CONFIGURATION.md / field-registry.js 为准
 #
 # 交付形态（outputMode 字段或 CLI -m / --mode）：
 #   config  完整配置（默认）｜ nodes  纯节点数组 ｜ report  审计报告 JSON
 #
 # 文档：
-#   README.md 快速开始 · CONFIGURATION.md 字段手册 · ARCHITECTURE.md 内部机制
+#   README.md 快速开始 · docs/CONFIGURATION.md 字段手册 · docs/ARCHITECTURE.md 内部机制
 # =====================================================================
 
 
@@ -164,7 +164,7 @@ showFeatureIcon: true              # 节点名后追加特征 Emoji（🚀 4K �
 # proxies 成员可写固定名，也可写宏：
 #   @matchedNodes  @residentialGroup  @defaultProxy  @standardOptions
 #   @activeRegions  @asia  @europe  @americas  @oceania  @sea  @preferredRegions  @nonCnRegions
-#   （完整宏表见 CONFIGURATION.md 2.1）
+#   （完整宏表见 docs/CONFIGURATION.md 2.1）
 # groups:
 #   - { ref: chatgpt }               # 引用内置 ChatGPT 组
 #   - { ref: gemini }

@@ -10,10 +10,11 @@
     "index.d.ts",
     "CHANGELOG.md",
     "config.example.yaml",
-    "CONFIGURATION.md",
-    "DEFAULTS.md",
-    "ARCHITECTURE.md",
-    "ROADMAP.md"
+    "docs/CONFIGURATION.md",
+    "docs/DEFAULTS.md",
+    "docs/ARCHITECTURE.md",
+    "docs/ROADMAP.md",
+    "docs/NAMING_GRAMMAR.md"
   ],
   "bin": {
     "mihomo-toolkit": "src/targets/cli.js"

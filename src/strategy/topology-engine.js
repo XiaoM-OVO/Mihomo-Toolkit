@@ -173,7 +173,7 @@ function resolveGroupProxies({
     // 2. 未命中任何已知宏的 `@` 符号：配置错误，fail-closed（禁止退化为字面组名或静默跳过）
     if (token.startsWith('@')) {
       throw new Error(
-        `[groups] 未知宏「${token}」，可用宏：${formatMacroHints()}（完整别名与含义见 CONFIGURATION.md）`
+        `[groups] 未知宏「${token}」，可用宏：${formatMacroHints()}（完整别名与含义见 docs/CONFIGURATION.md）`
       );
     }
 
