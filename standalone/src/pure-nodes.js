@@ -2,7 +2,7 @@
  * =========================================================================
  * 📦 Mihomo-Toolkit | 通用纯净节点清洗脚本 (Pure JS Edition) | MIT 许可证
  * =========================================================================
- * 🏷️ 版本: 1.3.1 (Build 2026.09.01)
+ * 🏷️ 版本: 1.3.2 (Build 2026.09.28)
  * 👤 作者: XiaoM-OVO
  * 🔌 环境: Node.js / Sub-Store / Surge / Loon / 浏览器 等(多端自适应)
  * 📝 描述: 零依赖跨平台节点处理核心，提供过滤、去重、重命名与自动排序功能。
@@ -293,7 +293,7 @@ function operator(proxies, targetPlatform, userConfig = {}) {
         error: (...args) => { if (currentLogLevel >= 1) console.error("[Pure]    ERR  " + args.map(redact).join(' ')); }
     };
 
-    logger.info("pure-nodes v1.3.1 已加载");
+    logger.info("pure-nodes v1.3.2 已加载");
 
     // =========================================================================
     // 🪛 构建动态字典
