@@ -14,7 +14,11 @@
     "docs/DEFAULTS.md",
     "docs/ARCHITECTURE.md",
     "docs/ROADMAP.md",
-    "docs/NAMING_GRAMMAR.md"
+    "docs/NAMING_GRAMMAR.md",
+    "docs/cli.md",
+    "docs/service.md",
+    "docs/security.md",
+    "docs/faq.md"
   ],
   "bin": {
     "mihomo-toolkit": "src/targets/cli.js"

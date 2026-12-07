@@ -53,13 +53,13 @@ if (!countMatch) {
   errors.push(`README.md 声明 ${countMatch[1]} 个源文件，实际 ${srcFiles.length} 个`);
 }
 
-// 5. README 的 CLI 参数速查必须覆盖 cli.js 的全部选项
+// 5. docs/cli.md 的 CLI 参数速查必须覆盖 cli.js 的全部选项
 const cliSource = read('src/targets/cli.js');
-const cliDoc = readme;
+const cliDoc = read('docs/cli.md');
 for (const optionLine of cliSource.split('\n').filter(line => line.includes('.option('))) {
   for (const flag of optionLine.match(/--[a-z][a-z-]*/g) || []) {
     if (!cliDoc.includes(flag)) {
-      errors.push(`README.md 命令行参数缺少 ${flag}`);
+      errors.push(`docs/cli.md 命令行参数缺少 ${flag}`);
     }
   }
 }
