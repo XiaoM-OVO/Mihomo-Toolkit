@@ -15,7 +15,6 @@
 | [service.md](service.md) | HTTP 订阅服务手册：Docker / Node.js 部署、鉴权与安全姿态、接入选型、资源配额、缓存容灾 |
 | [security.md](security.md) | 安全模型手册：信任分级与五大核心防护机制 |
 | [faq.md](faq.md) | 常见问题：两线关系、保留原名、容灾 403/502、顶层字段剥离、鉴权 403、客户端接入 |
-| [faq.md](faq.md) | 常见问题：改名、容灾、字段剥离、鉴权与客户端接入 |
 
 ## 记录与明细（history/）
 
