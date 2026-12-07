@@ -479,29 +479,557 @@ function mergeDnsAssets(into, from) {
   return into;
 }
 
+/** 订阅 tag 缺失时的兜底推导：URL hostname → 「订阅」（成功 / 失败两条路径共用） */
+function deriveTagFallback(sub) {
+  if (sub.url && sub.url.startsWith('http')) {
+    try { return new URL(sub.url).hostname; } catch {}
+  }
+  return '订阅';
+}
+
+/** 无显式 tag 时按节点名 [前缀] 投票取多数派（仅成功路径使用，失败路径无从扫描节点） */
+function inferNodePrefixTag(subProxies) {
+  const reg = /^\[([^\]]{1,12})\]/i;
+  const tagCounts = {};
+  for (const p of subProxies) {
+    if (p.name) {
+      const m = p.name.match(reg);
+      if (m) {
+        const tag = m[1].trim();
+        tagCounts[tag] = (tagCounts[tag] || 0) + 1;
+      }
+    }
+  }
+  let bestTag = '';
+  let maxCount = 0;
+  for (const [t, c] of Object.entries(tagCounts)) {
+    if (c > maxCount) { maxCount = c; bestTag = t; }
+  }
+  return bestTag;
+}
+
+/** 记录单订阅流量 / 到期信息，供全局总额看板聚合 */
+function recordSubInfo(collectedSubInfos, expireCutoffHours, subInfo, subTag) {
+  if (!subInfo) return;
+  const { upload, download, total, expire } = parseSubscriptionInfo(subInfo);
+  collectedSubInfos.push({
+    tag: subTag,
+    upload,
+    download,
+    total,
+    expire,
+    expired: isExpiredNow(expire, expireCutoffHours)
+  });
+}
+
+/**
+ * 渲染终态看板节点：到期 / 提前停用（含旧缓存命中）统一转为 🛑 套餐看板，
+ * 其余终态（401 / 流量耗尽 / 无法判定）渲染 ❌ 拉取失败占位。
+ * 订阅失败与成功收尾共用，避免各写一套分支。
+ */
+function buildTerminalNodes({ terminalKind = '', terminalReason = '', subInfo = null, tag = '', errorTag = tag, errorMessage = '', cutoffHours = 0, timeZone = '' }, dsh) {
+  if (subInfo && EXPIRY_TERMINAL_KINDS.includes(terminalKind)) {
+    const { nodes } = dsh.generateInfoNodes(subInfo, tag, { cutoffHours, timeZone });
+    if (nodes.length > 0) return nodes;
+  }
+  return [dsh.createFetchErrorNode(errorTag, terminalReason || errorMessage)];
+}
+
+/**
+ * 单订阅源拉取阶段：识别直连节点 / URI / 本地文件 / 远端订阅四种来源，
+ * 套用 L1 原始快照与失败退避容灾。只负责「拿到原始内容或抛出失败」，
+ * 不做解析、看板合成与状态登记；全部设置经 ctx 注入。
+ */
+async function fetchSubscriptionSource(sub, ctx) {
+  const { options, logger, showFullUrl, debug, resilience, staleMaxAgeMs,
+    subFreshTtlMs, expireCutoffHours, displayTimeZone, maxSubscriptionBytes,
+    effectiveProxyUrl, effectiveStrategy, fetchRetry, fetchTimeoutSec, isProxyAvailable } = ctx;
+  if (!isSubEnabled(sub)) {
+    return { sub, rawResult: null, error: null, disabled: true, terminal: false };
+  }
+  const isDirectNode = isDirectNodeSub(sub);
+  if (!sub.url && !sub.uri && !isDirectNode) return { sub, rawResult: null, error: null, skipped: true, terminal: false };
+  let isTerminal = false;
+  let terminalKind = '';
+  let terminalReason = '';
+  let terminalSubInfo = null;
+  try {
+    let rawResult;
+    if (isDirectNode) {
+      rawResult = { directProxies: [buildDirectProxy(sub)], subInfo: null, origin: 'direct' };
+    } else if (sub.uri) {
+      rawResult = { content: sub.uri, subInfo: null, origin: 'uri' };
+    } else {
+      const subKey = sub.url;
+      const initialStale = resilience.getStaleSnapshot(subKey);
+      const localSubPath = path.resolve(process.cwd(), sub.url);
+      if (!/^https?:\/\//i.test(sub.url) && fs.existsSync(localSubPath) && fs.statSync(localSubPath).isFile()) {
+        logger.debug(`📄 读取本地订阅文件：${sub.url}`);
+        rawResult = { content: fs.readFileSync(localSubPath, 'utf-8'), subInfo: null, origin: 'file' };
+      } else if (resilience.isInBackoff(subKey, options)) {
+        // 退避期内不再发起网络请求：有可用旧缓存直接复用，否则快速失败
+        const backoff = resilience.resolveBackoffStale(subKey, initialStale, staleMaxAgeMs, expireCutoffHours, displayTimeZone);
+        if (backoff && backoff.usable) {
+          logger.warn(`${ICONS.BACKOFF} ${sub.tag ? `[${sub.tag}] ` : ''}${TERMS.BACKOFF_SKIP}（${TERMS.FALLBACK_STALE}）：${redactUrl(sub.url, showFullUrl)}`);
+          rawResult = { content: backoff.stale.content, subInfo: backoff.stale.subInfo, stale: true, lastSuccessAt: backoff.stale.timestamp, origin: 'backoff-reuse' };
+        } else {
+          if (backoff && (backoff.expired || backoff.state.terminal)) {
+            isTerminal = true;
+            if (backoff.staleExpiry) {
+              terminalKind = backoff.staleExpiry.kind;
+              terminalReason = backoff.staleExpiry.reason;
+              terminalSubInfo = backoff.stale ? backoff.stale.subInfo : null;
+            }
+          }
+          const nextRetryAt = backoff ? backoff.state.nextRetryAt : Date.now() + 30000;
+          const retryInSec = Math.max(1, Math.ceil((nextRetryAt - Date.now()) / 1000));
+          const skipErr = new Error(`Subscription fetch skipped (failure backoff, retry in ${retryInSec}s)`);
+          skipErr.isBackoff = true;
+          skipErr.retryable = false;
+          throw skipErr;
+        }
+      } else {
+        // L1 原始订阅快照命中：新鲜期内直接复用，跳过网络请求。
+        // 该层与订阅 URL 绑定、不含 subDomain，因此预热（fetchOnly）写入的内容
+        // 可被任意 Host 的首次请求直接复用，无需再向订阅上游回源。
+        // 强制刷新（?refresh=1 / 预热 / 定时轮询 / SWR revalidate）一律绕过 L1，
+        // 保证「主动与后台更新」总是真实回源，只有用户请求的缓存 Miss 才复用快照。
+        const freshSnapshot = (!options.noCache && !options.forceRefresh)
+          ? resilience.getFreshSnapshot(subKey, subFreshTtlMs)
+          : null;
+        if (freshSnapshot) {
+          logger.debug(`${ICONS.SNAPSHOT} ${TERMS.SNAPSHOT}：${redactUrl(sub.url, showFullUrl)}`);
+          rawResult = { content: freshSnapshot.content, subInfo: freshSnapshot.subInfo, cached: true, lastSuccessAt: freshSnapshot.timestamp, origin: 'snapshot' };
+        } else {
+          try {
+            rawResult = await fetchNodes(sub.url, {
+              showFullUrl, debug, logger,
+              tag: sub.tag || '',
+              proxyUrl: effectiveProxyUrl,
+              strategy: effectiveStrategy,
+              perSubProxy: isProxyAvailable ? sub.proxy : false,
+              retry: typeof sub.retry === 'number' ? sub.retry : fetchRetry,
+              timeoutMs: fetchTimeoutSec * 1000,
+              maxBytes: maxSubscriptionBytes
+            });
+
+            // 校验成功响应（到期 / 流量耗尽 / 空节点 / 纯占位节点 → 抛错）
+            validateFetchedSubscription(rawResult, expireCutoffHours);
+            rawResult.origin = 'fetch';
+            resilience.clearFailure(subKey);
+          } catch (e) {
+            const decision = resilience.evaluateStaleFallback(e, { subKey, initialStale, staleMaxAgeMs, cutoffHours: expireCutoffHours, timeZone: displayTimeZone });
+
+            // 只要确认终态失效，无论旧缓存是否存在均必须上报终态信号
+            if (decision.isTerminal) {
+              isTerminal = true;
+              terminalKind = decision.terminalKind;
+              terminalReason = decision.terminalReason;
+              // 旧缓存命中终态时错误对象无 subInfo，须从决策快照取，用于渲染 🛑 看板
+              terminalSubInfo = e?.subInfo || decision.stale?.subInfo || null;
+            }
+            // 失败退避：记录失败次数与终态语义，供后续构建在退避期内快速跳过网络
+            resilience.recordFailure(subKey, e, isTerminal);
+
+            if (decision.allowFallback) {
+              logger.warn(`${ICONS.FALLBACK_STALE} ${sub.tag ? `[${sub.tag}] ` : ''}${TERMS.FETCH_ERROR}，已启用${TERMS.FALLBACK_STALE}：${e.message}`);
+              rawResult = { content: decision.stale.content, subInfo: decision.stale.subInfo, stale: true, lastSuccessAt: decision.stale.timestamp, origin: 'fallback-stale' };
+            } else {
+              resilience.logFallbackReject(logger, sub.url, decision.fallbackRejectReason, {
+                showFullUrl, debug
+              });
+              throw e;
+            }
+          }
+          // 仅真实拉取成功才刷新 L1 时间戳；命中快照（cached）不得回写，否则新鲜期会被无限续期
+          if (rawResult && !rawResult.stale && !rawResult.cached) {
+            resilience.saveSnapshot(subKey, rawResult.content, rawResult.subInfo, staleMaxAgeMs);
+          }
+        }
+      }
+    }
+    return { sub, rawResult, error: null, terminal: isTerminal, terminalKind, terminalReason, terminalSubInfo };
+  } catch (e) {
+    return { sub, rawResult: null, error: e, terminal: isTerminal, terminalKind, terminalReason, terminalSubInfo };
+  }
+}
+
+/**
+ * 单订阅源成功路径：解析节点、注入订阅级覆写、打信任元数据、合成看板、
+ * 提取 DNS 资产闭包并登记状态 / 汇总行。任何异常向上抛出，
+ * 由调用方转入失败路径处理（与拆解前同处一个 try/catch 的行为一致）。
+ */
+function processSuccessfulSource({ sub, rawResult }, sink, ctx) {
+  const { userConfig, logger, dsh, enableDashboard, outputMode,
+    expireCutoffHours, displayTimeZone, staleMaxAgeMs } = ctx;
+  const isDirect = isDirectNodeSub(sub) || Boolean(sub?.uri);
+  const subType = resolveSubType(sub);
+  recordSubInfo(sink.collectedSubInfos, expireCutoffHours, rawResult.subInfo, sub.tag);
+  let subConfig = { proxies: [] };
+  let subProxies = [];
+  if (rawResult.directProxies) {
+    subProxies = sanitizeExternalProxies(rawResult.directProxies);
+    subConfig = { proxies: subProxies };
+  } else {
+    subConfig = parseContent(rawResult.content);
+    subProxies = sanitizeExternalProxies(subConfig.proxies || []);
+  }
+
+  if (sub.name && subProxies.length === 1) {
+    subProxies[0].name = sub.name;
+  }
+
+  // 覆盖/指定单节点类型 (如配置了 type: 'http')
+  if (sub.type && subProxies.length === 1) {
+    subProxies[0].type = String(sub.type).toLowerCase();
+  }
+
+  // 注入链式代理 (dialerProxy / dialer-proxy)
+  const dialerProxyTarget = resolveDialerProxy(sub);
+  if (dialerProxyTarget) {
+    subProxies.forEach(p => {
+      p['dialer-proxy'] = dialerProxyTarget;
+    });
+  }
+
+  if (isDirect) {
+    const nameHint = subProxies[0] ? subProxies[0].name : '未知';
+    logger.debug(`📌 摄入单节点：${nameHint}${sub.tag ? ` [${sub.tag}]` : ''}`);
+  }
+
+  // 记录内部属性到元数据存储（不污染 proxy 节点对象）
+  const shouldKeepName = resolveShouldKeepName(sub);
+  const effectiveGroupTags = (Array.isArray(sub.groups) && sub.groups.length > 0) ? [...sub.groups] : [];
+
+  let effectiveTag = sub.tag;
+  if (!effectiveTag) {
+    effectiveTag = inferNodePrefixTag(subProxies) || deriveTagFallback(sub);
+  }
+  const effectiveIndexPrefix = sub.indexPrefix;
+
+  const resetText = dsh.extractResetText(sub, subProxies);
+  const rawCount = subProxies.length;
+  if (userConfig.removeInfoNodes !== false) {
+    subProxies = dsh.filterRawInfoNodes(subProxies, logger);
+  }
+  const filteredCount = rawCount - subProxies.length;
+
+  // Record only metadata assigned by this trusted subscription processor into WeakMap.
+  // Node objects remain 100% pure Mihomo schema without property pollution.
+  subProxies.forEach(p => markTrustedProxyMetadata(p, {
+    subTag: sub.tag || effectiveTag,
+    indexPrefix: effectiveIndexPrefix || '',
+    keepName: shouldKeepName,
+    groupTags: effectiveGroupTags,
+    rawName: p.name || ''
+  }));
+
+  const { nodes: synthNodes } = enableDashboard
+    ? dsh.generateInfoNodes(rawResult.subInfo, effectiveTag, {
+        isStale: !!rawResult.stale,
+        cutoffHours: expireCutoffHours,
+        timeZone: displayTimeZone,
+        resetText
+      })
+    : { nodes: [] };
+
+  if (synthNodes.length > 0) {
+    synthNodes.forEach(n => logger.debug(`📊 [合成看板] 「${n.name}」`));
+    subProxies.unshift(...synthNodes);
+  }
+
+  // 统一安全网关：控制面净化审计 + 节点专属资产闭包提取（详见 applySubscriptionGuards）
+  const { strippedCount, assets } = applySubscriptionGuards(subConfig, {
+    proxies: subProxies,
+    subUrl: sub.url,
+    identityUrl: sub.url || sub.uri || '',
+    tag: sub.tag || effectiveTag,
+    assetClosureMode: userConfig.assetClosure,
+    assetDomainAllowlist: userConfig.assetDomainAllowlist,
+    protectedDomains: userConfig.protectedDomains,
+    outputMode,
+    logger
+  });
+  mergeDnsAssets(sink.dnsAssets, assets);
+
+  sink.sourceSkeleton.proxies = sink.sourceSkeleton.proxies.concat(subProxies);
+
+  const nodeCount = subProxies.length;
+  sink.perSubCounts[isDirect ? `direct:${sub.tag || effectiveTag}` : String(sub.url)] = nodeCount;
+  // 单一时钟：输入的有效期 = 最后一次成功拉取时刻 + fetchStaleTtl
+  // 对 sticky 的 stale 数据，lastSuccessAt 保持为真实成功时刻，不随复用而刷新
+  const lastSuccessAt = Number.isFinite(rawResult.lastSuccessAt) ? rawResult.lastSuccessAt : Date.now();
+  sink.subStatuses.push({
+    tag: sub.tag || effectiveTag,
+    status: rawResult.stale ? 'stale' : 'ok',
+    nodeCount,
+    lastSuccessAt,
+    validUntil: lastSuccessAt + staleMaxAgeMs
+  });
+  sink.subSummaries.push({
+    type: subType,
+    nameHint: isDirect ? (subProxies[0] ? subProxies[0].name : '未知') : '',
+    tag: sub.tag || effectiveTag,
+    total: nodeCount,
+    filtered: filteredCount,
+    synth: synthNodes.length,
+    stripped: strippedCount,
+    // 本次数据的真实来源（回源 / 复用快照 / 缓存兜底 / 退避跳过 / 本地文件 / URI / 直连节点）
+    origin: rawResult.origin || (rawResult.stale ? 'fallback-stale' : rawResult.cached ? 'snapshot' : 'fetch'),
+    // 命中 L1 原始快照表示本次未回源，汇总树需如实标注，避免被误读为重新回源
+    cached: !!rawResult.cached,
+    // 使用缓存兜底说明本轮数据来自上次成功快照，与正常回源区分开
+    stale: !!rawResult.stale
+  });
+}
+
+/**
+ * 单订阅源失败路径：区分终态失效 / 退避跳过 / 真实拉取失败三类语义并分别呈现，
+ * 渲染看板占位节点并登记状态 / 汇总行。e 可能是拉取错误，
+ * 也可能是成功路径中途抛出的解析错误（行为与拆解前的同一 try/catch 一致）。
+ */
+function processFailedSource({ sub, error: e, terminal, terminalKind, terminalReason, terminalSubInfo }, sink, ctx) {
+  const { logger, dsh, showFullUrl, enableDashboard, expireCutoffHours, displayTimeZone, resilience } = ctx;
+  const isDirect = isDirectNodeSub(sub) || Boolean(sub?.uri);
+  const subType = resolveSubType(sub);
+  const subId = isDirect ? (sub.name || sub.tag || 'direct-node') : redactUrl(sub.url, showFullUrl);
+  const expiryTerminal = EXPIRY_TERMINAL_KINDS.includes(terminalKind);
+  // BackoffSkipped 是主动跳过请求，不是 FetchFailed；两者日志必须区分。
+  // 终态失效的长冷却与瞬时失败的短退避是两套策略，措辞必须分开。
+  const isBackoffSkip = e?.isBackoff === true;
+  const terminalSkip = isBackoffSkip && terminal;
+  const backoffState = sub.url && /^https?:\/\//i.test(sub.url) ? resilience.getBackoffState(sub.url) : null;
+  const retryInSec = backoffState ? Math.max(1, Math.ceil((backoffState.nextRetryAt - Date.now()) / 1000)) : 0;
+  const backoffFailures = backoffState ? backoffState.failures : 0;
+  const backoffArgs = {
+    failures: backoffFailures,
+    delayMs: backoffState?.delayMs,
+    remainingMs: backoffState ? backoffState.nextRetryAt - Date.now() : 0
+  };
+  const backoffDetail = resilience.formatBackoffDetail(backoffArgs);
+  const cooldownDetail = resilience.formatBackoffDetail({ ...backoffArgs, delayLabel: TERMS.LONG_COOLDOWN });
+  // 逐源明细仅在 debug 输出；info 级由下方「订阅源解析完成」汇总树保留每源一行
+  logger.debug(expiryTerminal
+    ? `${ICONS.TERMINAL} [${subId}] ${terminalReason}`
+    : terminalSkip
+      ? `${ICONS.TERMINAL} [${subId}] ${TERMS.TERMINAL} · ${TERMS.LONG_COOLDOWN}（${cooldownDetail}）`
+      : isBackoffSkip
+        ? `${ICONS.BACKOFF} [${subId}] ${TERMS.BACKOFF_SKIP}（${backoffDetail}）`
+        : `${ICONS.FETCH_FAILED} [${subId}] ${TERMS.FETCH_FAILED}：${terminalReason || e.message}`);
+
+  const effectiveTag = sub.tag || deriveTagFallback(sub);
+
+  if (enableDashboard) {
+    // 到期/提前停用（含旧缓存命中）渲染为 🛑 套餐看板，而非误导性的「拉取失败」❌
+    sink.sourceSkeleton.proxies.push(...buildTerminalNodes({
+      terminalKind,
+      terminalReason,
+      subInfo: terminalSubInfo,
+      tag: effectiveTag,
+      errorMessage: e.message,
+      cutoffHours: expireCutoffHours,
+      timeZone: displayTimeZone
+    }, dsh));
+  }
+
+  let shortMsg = terminalReason || e.message || TERMS.FETCH_FAILED;
+  if (/fetch failed/i.test(shortMsg)) shortMsg = '网络连接失败';
+  else if (/timeout/i.test(shortMsg)) shortMsg = '拉取超时';
+  else if (/HTTP Error: (\d+)/i.test(shortMsg)) shortMsg = `HTTP ${shortMsg.match(/HTTP Error: (\d+)/i)[1]}`;
+  else if (/no nodes/i.test(shortMsg)) shortMsg = '未解析到有效节点';
+  else if (/expired/i.test(shortMsg)) shortMsg = '订阅已失效';
+  else if (/quota exhausted/i.test(shortMsg)) shortMsg = '流量已耗尽';
+  else if (/SSRF 预检失败/i.test(shortMsg)) shortMsg = /解析失败|DNS/i.test(shortMsg) ? 'DNS 解析失败' : 'SSRF 策略拦截';
+  else if (/failure backoff/i.test(shortMsg)) shortMsg = '冷却期内不发起回源';
+
+  if (e?.subInfo) {
+    recordSubInfo(sink.collectedSubInfos, expireCutoffHours, e.subInfo, sub.tag);
+  }
+
+  sink.subStatuses.push({
+    tag: effectiveTag,
+    status: terminal ? 'terminal' : 'failed',
+    nodeCount: 0
+  });
+
+  sink.subSummaries.push({
+    type: subType,
+    nameHint: '',
+    tag: effectiveTag,
+    total: 0,
+    failed: true,
+    // 主动跳过请求（BackoffSkipped）与真实请求失败（FetchFailed）在日志上分开呈现；
+    // 两者在业务健康度上仍统一计入 failed，不改变 subStatuses 语义。
+    skipped: isBackoffSkip && !terminal,
+    origin: terminal ? 'terminal' : (isBackoffSkip ? 'backoff-skip' : 'fetch-failed'),
+    terminalKind,
+    // 终态失效（含 401 / 流量耗尽）在汇总树中必须标注终态，不能与瞬时失败混写
+    terminal: terminal === true,
+    failReason: shortMsg,
+    retryInSec,
+    backoffFailures,
+    backoffTotalSec: backoffState && Number.isFinite(backoffState.delayMs) ? Math.round(backoffState.delayMs / 1000) : 0
+  });
+}
+
+/** 汇总树里识别单个来源的内部键（仅用于日志展开与基线比较） */
+const sourceKeyOf = s => `${s.type || 'url'}:${s.tag}`;
+
+/**
+ * 与上一轮基线比较各源节点数并整体替换基线。
+ * 返回的变化表仅用于日志展开「数量变化的源」，不参与任何业务判定；
+ * 禁用 / 已删除的源自然淘汰。
+ */
+function collectSourceCountDeltas(subSummaries) {
+  const sourceDeltas = new Map();
+  subSummaries.forEach(s => {
+    if (s.disabled || s.failed) return;
+    const prev = sourceCountBaseline.get(sourceKeyOf(s));
+    const current = Number(s.total) || 0;
+    if (typeof prev === 'number' && prev !== current) sourceDeltas.set(sourceKeyOf(s), current - prev);
+  });
+  sourceCountBaseline.clear();
+  subSummaries.forEach(s => {
+    if (!s.disabled) sourceCountBaseline.set(sourceKeyOf(s), Number(s.total) || 0);
+  });
+  return sourceDeltas;
+}
+
+/**
+ * 根据逐订阅状态推导整体健康度：
+ * - hasFailedSub: 任一订阅非 ok（stale 也算降级失败，但仍有可用内容）
+ * - hasTerminalFailure: 可用订阅为 0，且所有已评估订阅均为终态失效
+ * - usableSubCount: 产出可用内容的订阅数（ok + stale）；为 0 时上层不得写入 Profile 缓存
+ */
+function deriveHealthStatuses(subStatuses) {
+  const usableSubCount = subStatuses.filter(s => s.status === 'ok' || s.status === 'stale').length;
+  const evaluatedStatuses = subStatuses.filter(s => s.status !== 'disabled');
+  const terminalCount = evaluatedStatuses.filter(s => s.status === 'terminal').length;
+  return {
+    usableSubCount,
+    hasFailedSub: subStatuses.some(s => s.status === 'stale' || s.status === 'failed' || s.status === 'terminal'),
+    hasTerminalFailure: usableSubCount === 0 && terminalCount > 0 && terminalCount === evaluatedStatuses.length
+  };
+}
+
+/**
+ * 来源汇总输出策略：
+ * - INFO：一行分类摘要 + 仅逐条展开「异常源」（失败 / 降级复用），健康源不再逐行刷屏，
+ *   但异常原因与终态标签仍完整保留，排查信息不降级；
+ * - DEBUG：完整逐源树（含各源节点数、过滤 / 合成 / 剥离明细）；
+ * - 全部命中 L1 新鲜快照时不回源：INFO 保持安静，debug 仍输出明细。
+ */
+function logSourceSummaries(subSummaries, sourceDeltas, logger) {
+  const renderBranch = (s, isLast) => {
+    const branch = isLast ? '└──' : '├──';
+    if (s.disabled) {
+      return `${branch} ${ICONS.DISABLED}${s.tag ? ` [${s.tag}]` : ''}：订阅${TERMS.DISABLED}（跳过回源）`;
+    }
+    if (s.failed) {
+      const expiryLabel = { expired: '已失效', 'stale-expired': '已失效', cutoff: '已停用', 'stale-cutoff': '已停用' }[s.terminalKind];
+      return `${branch} ${buildSubscriptionStateLine({ ...s, expiryLabel })}`;
+    }
+    const origin = describeOrigin(s.origin);
+    const details = [`来源：${origin.label}`];
+    if (s.filtered > 0) details.push(`过滤 ${s.filtered} 说明节点`);
+    if (s.synth > 0) details.push(`合成 ${s.synth} 看板`);
+    if (s.stripped > 0) details.push(`🛡️ 剥离 ${s.stripped} 越权`);
+    const delta = sourceDeltas.get(sourceKeyOf(s));
+    if (typeof delta === 'number') details.push(`较上次 ${delta > 0 ? '+' : ''}${delta}`);
+    const detailStr = `（${details.join(' · ')}）`;
+    const singleNode = s.type === 'uri' || s.origin === 'direct';
+    const namePart = singleNode ? `${s.nameHint}${s.tag ? ` [${s.tag}]` : ''}` : `[${s.tag}]`;
+    return `${branch} ${origin.icon} ${namePart}：${s.total} 个节点${detailStr}`;
+  };
+  const renderBranches = list => list.map((s, idx) => renderBranch(s, idx === list.length - 1));
+
+  const totalNodes = subSummaries.reduce((sum, s) => sum + (s.disabled ? 0 : (Number(s.total) || 0)), 0);
+  const allSnapshotReuse = subSummaries.length > 0 && subSummaries.every(s => s.cached);
+
+  if (allSnapshotReuse) {
+    if (typeof logger.debug === 'function') {
+      logger.debug([
+        `📡 全部订阅源${TERMS.SNAPSHOT}，未发起${TERMS.FETCH}（${subSummaries.length} 个源）：`,
+        ...subSummaries.map((s, idx) =>
+          `${idx === subSummaries.length - 1 ? '└──' : '├──'} ${ICONS.SNAPSHOT} [${s.tag}]：${s.total} 个节点（来源：${TERMS.SNAPSHOT}）`)
+      ].join('\n'));
+    }
+    return;
+  }
+
+  const counts = { fetch: 0, snapshot: 0, stale: 0, single: 0, file: 0, failed: 0, disabled: 0 };
+  subSummaries.forEach(s => {
+    if (s.disabled) counts.disabled++;
+    else if (s.failed) counts.failed++;
+    else if (s.stale) counts.stale++;
+    else if (s.type === 'uri' || s.origin === 'direct') counts.single++;
+    else if (s.origin === 'file') counts.file++;
+    else if (s.cached) counts.snapshot++;
+    else counts.fetch++;
+  });
+  const summaryParts = [
+    ['fetch', '回源'], ['snapshot', '复用快照'], ['stale', '降级复用'],
+    ['single', '单节点'], ['file', '本地文件'], ['failed', '失败'], ['disabled', '已禁用']
+  ].filter(([key]) => counts[key] > 0).map(([key, label]) => `${label} ${counts[key]}`);
+  // 异常源（失败 / 降级复用）与节点数变化源逐条展开；禁用源是用户意图，其余明细留在 debug
+  const expanded = subSummaries.filter(s => !s.disabled && (s.failed || s.stale || sourceDeltas.has(sourceKeyOf(s))));
+  logger.info([
+    `📡 订阅源解析完成（${subSummaries.length} 个源 · 共 ${totalNodes} 个节点）：${summaryParts.join(' · ')}`,
+    ...renderBranches(expanded)
+  ].join('\n'));
+  if (typeof logger.debug === 'function') {
+    logger.debug([`📡 订阅源明细（${subSummaries.length} 个源）：`, ...renderBranches(subSummaries)].join('\n'));
+  }
+}
+
+/**
+ * 多订阅（>=2 个有流量的有效源）且启用看板时，在最顶部注入一组「全局总额」配对节点（流量 + 到期）。
+ */
+function injectGlobalDashboardNodes(sink, ctx) {
+  const { userConfig, logger, dsh, enableDashboard, expireCutoffHours, displayTimeZone } = ctx;
+  const activeSubsWithTraffic = sink.collectedSubInfos.filter(s => !s.expired && s.total > 0);
+  if (!enableDashboard || activeSubsWithTraffic.length <= 1) return;
+  // 此处仅取聚合数值用于注入全局看板；「过期订阅跳过流量聚合」告警统一由最终配置组装输出一次
+  const agg = typeof dsh.aggregateSubscriptions === 'function'
+    ? dsh.aggregateSubscriptions(sink.collectedSubInfos, { expireAggregation: userConfig.expireAggregation, logger, warnExpiredSubs: false })
+    : null;
+  if (agg && agg.globalTotal > 0 && typeof dsh.buildGlobalDashboardNodes === 'function') {
+    const topNodes = dsh.buildGlobalDashboardNodes({
+      globalUpload: agg.globalUpload,
+      globalDownload: agg.globalDownload,
+      globalTotal: agg.globalTotal,
+      globalExpire: agg.globalExpire,
+      expireAggregation: userConfig.expireAggregation,
+      cutoffHours: expireCutoffHours,
+      timeZone: displayTimeZone
+    });
+    if (topNodes && topNodes.length > 0) {
+      topNodes.forEach(n => logger.debug(`📊 [全局看板] 「${n.name}」`));
+      sink.sourceSkeleton.proxies.unshift(...topNodes);
+    }
+  }
+}
+
 /**
  * 处理所有订阅源，并完成前置解析与看板合成
+ *
+ * 阶段划分：前置自检（代理 / TUN）→ 并发拉取（fetchSubscriptionSource）→
+ * 逐源处理（processSuccessfulSource / processFailedSource）→
+ * 汇总日志与全局看板注入 → 健康度推导 → 解析器冲突决议。
  */
 async function processSubscriptionSources({ subscriptions, userConfig = {}, options = {}, logger, dashboard, outputMode = 'config' }) {
-  const dsh = getDashboard(dashboard);
-  const extractResetText = dsh.extractResetText || (() => '');
-  const filterRawInfoNodes = dsh.filterRawInfoNodes || ((p) => p);
-  const generateInfoNodes = dsh.generateInfoNodes || (() => ({ nodes: [], expireDays: -1 }));
-  const sortDashboardNodes = dsh.sortDashboardNodes || (nodes => nodes);
-  const createFetchErrorNode = dsh.createFetchErrorNode || ((tag, msg) => markTrustedSynthetic({ name: `${ICONS.FETCH_FAILED} [${tag}] ${TERMS.FETCH_FAILED}：${msg}`, type: 'direct', server: '1.0.0.1', port: 80, isSyntheticInfo: true }));
+  const rawDashboard = getDashboard(dashboard);
+  // 统一解耦 Strategy 层看板逻辑：遵循洋葱模型，由上层 Pipeline 显式注入依赖，杜绝反向 require
+  const dsh = {
+    extractResetText: rawDashboard.extractResetText || (() => ''),
+    filterRawInfoNodes: rawDashboard.filterRawInfoNodes || ((p) => p),
+    generateInfoNodes: rawDashboard.generateInfoNodes || (() => ({ nodes: [], expireDays: -1 })),
+    sortDashboardNodes: rawDashboard.sortDashboardNodes || (nodes => nodes),
+    createFetchErrorNode: rawDashboard.createFetchErrorNode || ((tag, msg) => markTrustedSynthetic({ name: `${ICONS.FETCH_FAILED} [${tag}] ${TERMS.FETCH_FAILED}：${msg}`, type: 'direct', server: '1.0.0.1', port: 80, isSyntheticInfo: true })),
+    aggregateSubscriptions: rawDashboard.aggregateSubscriptions,
+    buildGlobalDashboardNodes: rawDashboard.buildGlobalDashboardNodes
+  };
 
-  /**
-   * 渲染终态看板节点：到期 / 提前停用（含旧缓存命中）统一转为 🛑 套餐看板，
-   * 其余终态（401 / 流量耗尽 / 无法判定）渲染 ❌ 拉取失败占位。
-   * 订阅失败与成功收尾共用，避免各写一套分支。
-   */
-  function buildTerminalNodes({ terminalKind = '', terminalReason = '', subInfo = null, tag = '', errorTag = tag, errorMessage = '', cutoffHours = 0, timeZone = '' }) {
-    if (subInfo && EXPIRY_TERMINAL_KINDS.includes(terminalKind)) {
-      const { nodes } = generateInfoNodes(subInfo, tag, { cutoffHours, timeZone });
-      if (nodes.length > 0) return nodes;
-    }
-    return [createFetchErrorNode(errorTag, terminalReason || errorMessage)];
-  }
   const showFullUrl = userConfig.redactLevel === 'off';
   const debug = !!options.debug || userConfig.logLevel === 'debug';
   const enableDashboard = userConfig.enableDashboard !== false;
@@ -528,21 +1056,23 @@ async function processSubscriptionSources({ subscriptions, userConfig = {}, opti
     ? securityLimits.maxSubscriptionBytes
     : DEFAULT_REQUEST_LIMITS.maxSubscriptionBytes;
 
-  const sourceSkeleton = { proxies: [] };
   /** 订阅携带的节点专属 DNS 资产闭包累积容器（显式值通道，最终由 strategy 层消费） */
   const dnsAssets = {
     hosts: {}, policies: {}, fakeIpFilters: [], proxyResolvers: [],
     resolverCandidates: [], resolverPolicies: {}, hasResolverCandidates: false
   };
-  let hasFailedSub = false;
-  let hasTerminalFailure = false;
-  const collectedSubInfos = [];
-  /** 每个已评估订阅的可用性快照：ok | stale | failed | terminal | disabled */
-  const subStatuses = [];
-  /** 产出可用内容的订阅数（ok + stale）；为 0 时上层不得写入 Profile 缓存 */
-  let usableSubCount = 0;
-  /** 单订阅节点数统计，用于资源配额校验 (perSubscriptionMaxNodes) */
-  const perSubCounts = {};
+  /** 本轮构建的累积容器：由各阶段函数显式写入，替代闭包共享 */
+  const sink = {
+    sourceSkeleton: { proxies: [] },
+    dnsAssets,
+    collectedSubInfos: [],
+    /** 每个已评估订阅的可用性快照：ok | stale | failed | terminal | disabled */
+    subStatuses: [],
+    /** 逐源汇总行（供汇总树与健康度推导） */
+    subSummaries: [],
+    /** 单订阅节点数统计，用于资源配额校验 (perSubscriptionMaxNodes) */
+    perSubCounts: {}
+  };
 
   // 前置自检本地代理端口与 TUN 虚拟网卡状态
   const proxyPort = userConfig.fetchProxyPort;
@@ -578,499 +1108,57 @@ async function processSubscriptionSources({ subscriptions, userConfig = {}, opti
     }
   }
 
-  const effectiveProxyUrl = isProxyAvailable ? resolveProxyUrl(userConfig) : '';
-  const effectiveStrategy = isProxyAvailable ? userConfig.fetchProxyStrategy : 'direct';
-
-  function recordSubInfo(subInfo, subTag) {
-    if (!subInfo) return;
-    const { upload, download, total, expire } = parseSubscriptionInfo(subInfo);
-    collectedSubInfos.push({
-      tag: subTag,
-      upload,
-      download,
-      total,
-      expire,
-      expired: isExpiredNow(expire, expireCutoffHours)
-    });
-  }
+  // 各阶段共享的设置通道：per-build 不可变，累积状态一律走 sink
+  const ctx = {
+    options, userConfig, logger, dsh,
+    showFullUrl, debug, enableDashboard, outputMode,
+    resilience, staleMaxAgeMs, subFreshTtlMs, expireCutoffHours, displayTimeZone,
+    maxSubscriptionBytes,
+    effectiveProxyUrl: isProxyAvailable ? resolveProxyUrl(userConfig) : '',
+    effectiveStrategy: isProxyAvailable ? userConfig.fetchProxyStrategy : 'direct',
+    fetchRetry, fetchTimeoutSec, isProxyAvailable
+  };
 
   // 1. 多订阅并发拉取分支
   if (subscriptions && Array.isArray(subscriptions) && subscriptions.length > 0) {
-    const fetchTasks = subscriptions.map(async (sub) => {
-      if (!isSubEnabled(sub)) {
-        return { sub, rawResult: null, error: null, disabled: true, terminal: false };
-      }
-      const isDirectNode = isDirectNodeSub(sub);
-      if (!sub.url && !sub.uri && !isDirectNode) return { sub, rawResult: null, error: null, skipped: true, terminal: false };
-      let isTerminal = false;
-      let terminalKind = '';
-      let terminalReason = '';
-      let terminalSubInfo = null;
-      try {
-        let rawResult;
-        if (isDirectNode) {
-          rawResult = { directProxies: [buildDirectProxy(sub)], subInfo: null, origin: 'direct' };
-        } else if (sub.uri) {
-          rawResult = { content: sub.uri, subInfo: null, origin: 'uri' };
-        } else {
-          const subKey = sub.url;
-          const initialStale = resilience.getStaleSnapshot(subKey);
-          const localSubPath = path.resolve(process.cwd(), sub.url);
-          if (!/^https?:\/\//i.test(sub.url) && fs.existsSync(localSubPath) && fs.statSync(localSubPath).isFile()) {
-            logger.debug(`📄 读取本地订阅文件：${sub.url}`);
-            rawResult = { content: fs.readFileSync(localSubPath, 'utf-8'), subInfo: null, origin: 'file' };
-          } else if (resilience.isInBackoff(subKey, options)) {
-            // 退避期内不再发起网络请求：有可用旧缓存直接复用，否则快速失败
-            const backoff = resilience.resolveBackoffStale(subKey, initialStale, staleMaxAgeMs, expireCutoffHours, displayTimeZone);
-            if (backoff && backoff.usable) {
-              logger.warn(`${ICONS.BACKOFF} ${sub.tag ? `[${sub.tag}] ` : ''}${TERMS.BACKOFF_SKIP}（${TERMS.FALLBACK_STALE}）：${redactUrl(sub.url, showFullUrl)}`);
-              rawResult = { content: backoff.stale.content, subInfo: backoff.stale.subInfo, stale: true, lastSuccessAt: backoff.stale.timestamp, origin: 'backoff-reuse' };
-            } else {
-              if (backoff && (backoff.expired || backoff.state.terminal)) {
-                isTerminal = true;
-                if (backoff.staleExpiry) {
-                  terminalKind = backoff.staleExpiry.kind;
-                  terminalReason = backoff.staleExpiry.reason;
-                  terminalSubInfo = backoff.stale ? backoff.stale.subInfo : null;
-                }
-              }
-              const nextRetryAt = backoff ? backoff.state.nextRetryAt : Date.now() + 30000;
-              const retryInSec = Math.max(1, Math.ceil((nextRetryAt - Date.now()) / 1000));
-              const skipErr = new Error(`Subscription fetch skipped (failure backoff, retry in ${retryInSec}s)`);
-              skipErr.isBackoff = true;
-              skipErr.retryable = false;
-              throw skipErr;
-            }
-          } else {
-            // L1 原始订阅快照命中：新鲜期内直接复用，跳过网络请求。
-            // 该层与订阅 URL 绑定、不含 subDomain，因此预热（fetchOnly）写入的内容
-            // 可被任意 Host 的首次请求直接复用，无需再向订阅上游回源。
-            // 强制刷新（?refresh=1 / 预热 / 定时轮询 / SWR revalidate）一律绕过 L1，
-            // 保证「主动与后台更新」总是真实回源，只有用户请求的缓存 Miss 才复用快照。
-            const freshSnapshot = (!options.noCache && !options.forceRefresh)
-              ? resilience.getFreshSnapshot(subKey, subFreshTtlMs)
-              : null;
-            if (freshSnapshot) {
-              logger.debug(`${ICONS.SNAPSHOT} ${TERMS.SNAPSHOT}：${redactUrl(sub.url, showFullUrl)}`);
-              rawResult = { content: freshSnapshot.content, subInfo: freshSnapshot.subInfo, cached: true, lastSuccessAt: freshSnapshot.timestamp, origin: 'snapshot' };
-            } else {
-              try {
-                rawResult = await fetchNodes(sub.url, {
-                  showFullUrl, debug, logger,
-                  tag: sub.tag || '',
-                  proxyUrl: effectiveProxyUrl,
-                  strategy: effectiveStrategy,
-                  perSubProxy: isProxyAvailable ? sub.proxy : false,
-                  retry: typeof sub.retry === 'number' ? sub.retry : fetchRetry,
-                  timeoutMs: fetchTimeoutSec * 1000,
-                  maxBytes: maxSubscriptionBytes
-                });
+    const fetchedResults = await Promise.all(subscriptions.map(sub => fetchSubscriptionSource(sub, ctx)));
 
-                // 校验成功响应（到期 / 流量耗尽 / 空节点 / 纯占位节点 → 抛错）
-                validateFetchedSubscription(rawResult, expireCutoffHours);
-                rawResult.origin = 'fetch';
-                resilience.clearFailure(subKey);
-              } catch (e) {
-                const decision = resilience.evaluateStaleFallback(e, { subKey, initialStale, staleMaxAgeMs, cutoffHours: expireCutoffHours, timeZone: displayTimeZone });
-
-                // 只要确认终态失效，无论旧缓存是否存在均必须上报终态信号
-                if (decision.isTerminal) {
-                  isTerminal = true;
-                  terminalKind = decision.terminalKind;
-                  terminalReason = decision.terminalReason;
-                  // 旧缓存命中终态时错误对象无 subInfo，须从决策快照取，用于渲染 🛑 看板
-                  terminalSubInfo = e?.subInfo || decision.stale?.subInfo || null;
-                }
-                // 失败退避：记录失败次数与终态语义，供后续构建在退避期内快速跳过网络
-                resilience.recordFailure(subKey, e, isTerminal);
-
-                if (decision.allowFallback) {
-                  logger.warn(`${ICONS.FALLBACK_STALE} ${sub.tag ? `[${sub.tag}] ` : ''}${TERMS.FETCH_ERROR}，已启用${TERMS.FALLBACK_STALE}：${e.message}`);
-                  rawResult = { content: decision.stale.content, subInfo: decision.stale.subInfo, stale: true, lastSuccessAt: decision.stale.timestamp, origin: 'fallback-stale' };
-                } else {
-                  resilience.logFallbackReject(logger, sub.url, decision.fallbackRejectReason, {
-                    showFullUrl, debug: options.debug || userConfig.logLevel === 'debug'
-                  });
-                  throw e;
-                }
-              }
-              // 仅真实拉取成功才刷新 L1 时间戳；命中快照（cached）不得回写，否则新鲜期会被无限续期
-              if (rawResult && !rawResult.stale && !rawResult.cached) {
-                resilience.saveSnapshot(subKey, rawResult.content, rawResult.subInfo, staleMaxAgeMs);
-              }
-            }
-          }
-        }
-        return { sub, rawResult, error: null, terminal: isTerminal, terminalKind, terminalReason, terminalSubInfo };
-      } catch (e) {
-        return { sub, rawResult: null, error: e, terminal: isTerminal, terminalKind, terminalReason, terminalSubInfo };
-      }
-    });
-
-    const fetchedResults = await Promise.all(fetchTasks);
-    const subSummaries = [];
-
-    for (const { sub, rawResult, error, disabled, skipped, terminal, terminalKind, terminalReason, terminalSubInfo } of fetchedResults) {
-      const isDirect = isDirectNodeSub(sub) || Boolean(sub?.uri);
-      const subType = resolveSubType(sub);
+    for (const entry of fetchedResults) {
+      const { sub, rawResult, error, disabled, skipped } = entry;
       if (disabled) {
         const tag = sub.tag || (sub.url ? redactUrl(sub.url, showFullUrl) : (sub.name || '自建'));
-        subSummaries.push({ disabled: true, tag, type: subType });
-        subStatuses.push({ tag, status: 'disabled', nodeCount: 0 });
+        sink.subSummaries.push({ disabled: true, tag, type: resolveSubType(sub) });
+        sink.subStatuses.push({ tag, status: 'disabled', nodeCount: 0 });
         continue;
       }
       if (skipped) continue;
       if (!rawResult && !error) continue;
       try {
         if (error) throw error;
-        recordSubInfo(rawResult.subInfo, sub.tag);
-        let subConfig = { proxies: [] };
-        let subProxies = [];
-        if (rawResult.directProxies) {
-          subProxies = sanitizeExternalProxies(rawResult.directProxies);
-          subConfig = { proxies: subProxies };
-        } else {
-          subConfig = parseContent(rawResult.content);
-          subProxies = sanitizeExternalProxies(subConfig.proxies || []);
-        }
-
-        if (sub.name && subProxies.length === 1) {
-          subProxies[0].name = sub.name;
-        }
-
-        // 覆盖/指定单节点类型 (如配置了 type: 'http')
-        if (sub.type && subProxies.length === 1) {
-          subProxies[0].type = String(sub.type).toLowerCase();
-        }
-
-        // 注入链式代理 (dialerProxy / dialer-proxy)
-        const dialerProxyTarget = resolveDialerProxy(sub);
-        if (dialerProxyTarget) {
-          subProxies.forEach(p => {
-            p['dialer-proxy'] = dialerProxyTarget;
-          });
-        }
-
-        if (isDirect) {
-          const nameHint = subProxies[0] ? subProxies[0].name : '未知';
-          logger.debug(`📌 摄入单节点：${nameHint}${sub.tag ? ` [${sub.tag}]` : ''}`);
-        }
-
-        // 记录内部属性到元数据存储（不污染 proxy 节点对象）
-        const shouldKeepName = resolveShouldKeepName(sub);
-        const effectiveGroupTags = (Array.isArray(sub.groups) && sub.groups.length > 0) ? [...sub.groups] : [];
-
-        let effectiveTag = sub.tag;
-        const effectiveIndexPrefix = sub.indexPrefix;
-        if (!effectiveTag) {
-          const reg = /^\[([^\]]{1,12})\]/i;
-          const tagCounts = {};
-          for (const p of subProxies) {
-            if (p.name) {
-              const m = p.name.match(reg);
-              if (m) {
-                const tag = m[1].trim();
-                tagCounts[tag] = (tagCounts[tag] || 0) + 1;
-              }
-            }
-          }
-          let bestTag = '';
-          let maxCount = 0;
-          for (const [t, c] of Object.entries(tagCounts)) {
-            if (c > maxCount) { maxCount = c; bestTag = t; }
-          }
-          effectiveTag = bestTag;
-          if (!effectiveTag && sub.url && sub.url.startsWith('http')) {
-            try { effectiveTag = new URL(sub.url).hostname; } catch {}
-          }
-          if (!effectiveTag) effectiveTag = '订阅';
-        }
-
-        const resetText = extractResetText(sub, subProxies);
-        const rawCount = subProxies.length;
-        if (userConfig.removeInfoNodes !== false) {
-          subProxies = filterRawInfoNodes(subProxies, logger);
-        }
-        const filteredCount = rawCount - subProxies.length;
-
-        // Record only metadata assigned by this trusted subscription processor into WeakMap.
-        // Node objects remain 100% pure Mihomo schema without property pollution.
-        subProxies.forEach(p => markTrustedProxyMetadata(p, {
-          subTag: sub.tag || effectiveTag,
-          indexPrefix: effectiveIndexPrefix || '',
-          keepName: shouldKeepName,
-          groupTags: effectiveGroupTags,
-          rawName: p.name || ''
-        }));
-
-        const { nodes: synthNodes } = enableDashboard
-          ? generateInfoNodes(rawResult.subInfo, effectiveTag, {
-              isStale: !!rawResult.stale,
-              cutoffHours: expireCutoffHours,
-              timeZone: displayTimeZone,
-              resetText
-            })
-          : { nodes: [] };
-
-        if (synthNodes.length > 0) {
-          synthNodes.forEach(n => logger.debug(`📊 [合成看板] 「${n.name}」`));
-          subProxies.unshift(...synthNodes);
-        }
-
-        // 统一安全网关：控制面净化审计 + 节点专属资产闭包提取（详见 applySubscriptionGuards）
-        const { strippedCount, assets } = applySubscriptionGuards(subConfig, {
-          proxies: subProxies,
-          subUrl: sub.url,
-          identityUrl: sub.url || sub.uri || '',
-          tag: sub.tag || effectiveTag,
-          assetClosureMode: userConfig.assetClosure,
-          assetDomainAllowlist: userConfig.assetDomainAllowlist,
-          protectedDomains: userConfig.protectedDomains,
-          outputMode,
-          logger
-        });
-        mergeDnsAssets(dnsAssets, assets);
-
-        sourceSkeleton.proxies = sourceSkeleton.proxies.concat(subProxies);
-
-        const nodeCount = subProxies.length;
-        perSubCounts[isDirect ? `direct:${sub.tag || effectiveTag}` : String(sub.url)] = nodeCount;
-        // 单一时钟：输入的有效期 = 最后一次成功拉取时刻 + fetchStaleTtl
-        // 对 sticky 的 stale 数据，lastSuccessAt 保持为真实成功时刻，不随复用而刷新
-        const lastSuccessAt = Number.isFinite(rawResult.lastSuccessAt) ? rawResult.lastSuccessAt : Date.now();
-        subStatuses.push({
-          tag: sub.tag || effectiveTag,
-          status: rawResult.stale ? 'stale' : 'ok',
-          nodeCount,
-          lastSuccessAt,
-          validUntil: lastSuccessAt + staleMaxAgeMs
-        });
-        subSummaries.push({
-          type: subType,
-          nameHint: isDirect ? (subProxies[0] ? subProxies[0].name : '未知') : '',
-          tag: sub.tag || effectiveTag,
-          total: nodeCount,
-          filtered: filteredCount,
-          synth: synthNodes.length,
-          stripped: strippedCount,
-          // 本次数据的真实来源（回源 / 复用快照 / 缓存兜底 / 退避跳过 / 本地文件 / URI / 直连节点）
-          origin: rawResult.origin || (rawResult.stale ? 'fallback-stale' : rawResult.cached ? 'snapshot' : 'fetch'),
-          // 命中 L1 原始快照表示本次未回源，汇总树需如实标注，避免被误读为重新回源
-          cached: !!rawResult.cached,
-          // 使用缓存兜底说明本轮数据来自上次成功快照，与正常回源区分开
-          stale: !!rawResult.stale
-        });
+        processSuccessfulSource(entry, sink, ctx);
       } catch (e) {
-        const subId = isDirect ? (sub.name || sub.tag || 'direct-node') : redactUrl(sub.url, showFullUrl);
-        const expiryTerminal = EXPIRY_TERMINAL_KINDS.includes(terminalKind);
-        // BackoffSkipped 是主动跳过请求，不是 FetchFailed；两者日志必须区分。
-        // 终态失效的长冷却与瞬时失败的短退避是两套策略，措辞必须分开。
-        const isBackoffSkip = e?.isBackoff === true;
-        const terminalSkip = isBackoffSkip && terminal;
-        const backoffState = sub.url && /^https?:\/\//i.test(sub.url) ? resilience.getBackoffState(sub.url) : null;
-        const retryInSec = backoffState ? Math.max(1, Math.ceil((backoffState.nextRetryAt - Date.now()) / 1000)) : 0;
-        const backoffFailures = backoffState ? backoffState.failures : 0;
-        const backoffTotalSec = backoffState && Number.isFinite(backoffState.delayMs) ? Math.round(backoffState.delayMs / 1000) : 0;
-        const backoffDetail = resilience.formatBackoffDetail({
-          failures: backoffFailures,
-          delayMs: backoffState?.delayMs,
-          remainingMs: backoffState ? backoffState.nextRetryAt - Date.now() : 0
-        });
-        const cooldownDetail = resilience.formatBackoffDetail({
-          failures: backoffFailures,
-          delayMs: backoffState?.delayMs,
-          remainingMs: backoffState ? backoffState.nextRetryAt - Date.now() : 0,
-          delayLabel: TERMS.LONG_COOLDOWN
-        });
-        // 逐源明细仅在 debug 输出；info 级由下方「订阅源解析完成」汇总树保留每源一行
-        logger.debug(expiryTerminal
-          ? `${ICONS.TERMINAL} [${subId}] ${terminalReason}`
-          : terminalSkip
-            ? `${ICONS.TERMINAL} [${subId}] ${TERMS.TERMINAL} · ${TERMS.LONG_COOLDOWN}（${cooldownDetail}）`
-            : isBackoffSkip
-              ? `${ICONS.BACKOFF} [${subId}] ${TERMS.BACKOFF_SKIP}（${backoffDetail}）`
-              : `${ICONS.FETCH_FAILED} [${subId}] ${TERMS.FETCH_FAILED}：${terminalReason || e.message}`);
-
-        let effectiveTag = sub.tag;
-        if (!effectiveTag && sub.url && sub.url.startsWith('http')) {
-          try { effectiveTag = new URL(sub.url).hostname; } catch {}
-        }
-        if (!effectiveTag) effectiveTag = '订阅';
-
-        if (enableDashboard) {
-          // 到期/提前停用（含旧缓存命中）渲染为 🛑 套餐看板，而非误导性的「拉取失败」❌
-          sourceSkeleton.proxies.push(...buildTerminalNodes({
-            terminalKind,
-            terminalReason,
-            subInfo: terminalSubInfo,
-            tag: effectiveTag,
-            errorMessage: e.message,
-            cutoffHours: expireCutoffHours,
-            timeZone: displayTimeZone
-          }));
-        }
-
-        let shortMsg = terminalReason || e.message || TERMS.FETCH_FAILED;
-        if (/fetch failed/i.test(shortMsg)) shortMsg = '网络连接失败';
-        else if (/timeout/i.test(shortMsg)) shortMsg = '拉取超时';
-        else if (/HTTP Error: (\d+)/i.test(shortMsg)) shortMsg = `HTTP ${shortMsg.match(/HTTP Error: (\d+)/i)[1]}`;
-        else if (/no nodes/i.test(shortMsg)) shortMsg = '未解析到有效节点';
-        else if (/expired/i.test(shortMsg)) shortMsg = '订阅已失效';
-        else if (/quota exhausted/i.test(shortMsg)) shortMsg = '流量已耗尽';
-        else if (/SSRF 预检失败/i.test(shortMsg)) shortMsg = /解析失败|DNS/i.test(shortMsg) ? 'DNS 解析失败' : 'SSRF 策略拦截';
-        else if (/failure backoff/i.test(shortMsg)) shortMsg = '冷却期内不发起回源';
-
-        if (e?.subInfo) {
-          recordSubInfo(e.subInfo, sub.tag);
-        }
-
-        subStatuses.push({
-          tag: effectiveTag,
-          status: terminal ? 'terminal' : 'failed',
-          nodeCount: 0
-        });
-
-        subSummaries.push({
-          type: subType,
-          nameHint: '',
-          tag: effectiveTag,
-          total: 0,
-          failed: true,
-          // 主动跳过请求（BackoffSkipped）与真实请求失败（FetchFailed）在日志上分开呈现；
-          // 两者在业务健康度上仍统一计入 failed，不改变 subStatuses 语义。
-          skipped: isBackoffSkip && !terminal,
-          origin: terminal ? 'terminal' : (isBackoffSkip ? 'backoff-skip' : 'fetch-failed'),
-          terminalKind,
-          // 终态失效（含 401 / 流量耗尽）在汇总树中必须标注终态，不能与瞬时失败混写
-          terminal: terminal === true,
-          failReason: shortMsg,
-          retryInSec,
-          backoffFailures,
-          backoffTotalSec
-        });
+        processFailedSource({ ...entry, error: e }, sink, ctx);
       }
     }
 
-    // 根据逐订阅状态推导整体健康度：
-    // - hasFailedSub: 任一订阅非 ok（stale 也算降级失败，但仍有可用内容）
-    // - hasTerminalFailure: 可用订阅为 0，且所有已评估订阅均为终态失效
-    usableSubCount = subStatuses.filter(s => s.status === 'ok' || s.status === 'stale').length;
-    const evaluatedStatuses = subStatuses.filter(s => s.status !== 'disabled');
-    const terminalCount = evaluatedStatuses.filter(s => s.status === 'terminal').length;
-    hasFailedSub = subStatuses.some(s => s.status === 'stale' || s.status === 'failed' || s.status === 'terminal');
-    hasTerminalFailure = usableSubCount === 0 && terminalCount > 0 && terminalCount === evaluatedStatuses.length;
-
-    // 来源汇总输出策略：
-    // - INFO：一行分类摘要 + 仅逐条展开「异常源」（失败 / 降级复用），健康源不再逐行刷屏，
-    //   但异常原因与终态标签仍完整保留，排查信息不降级；
-    // - DEBUG：完整逐源树（含各源节点数、过滤 / 合成 / 剥离明细）；
-    // - 全部命中 L1 新鲜快照时不回源：INFO 保持安静，debug 仍输出明细。
-    const allSnapshotReuse = subSummaries.length > 0 && subSummaries.every(s => s.cached);
-    // 变化感知：与上一轮基线比较各源节点数，仅用于日志展开；本轮结束后整体替换基线
-    const sourceKey = s => `${s.type || 'url'}:${s.tag}`;
-    const totalNodes = subSummaries.reduce((sum, s) => sum + (s.disabled ? 0 : (Number(s.total) || 0)), 0);
-    const sourceDeltas = new Map();
-    subSummaries.forEach(s => {
-      if (s.disabled || s.failed) return;
-      const prev = sourceCountBaseline.get(sourceKey(s));
-      const current = Number(s.total) || 0;
-      if (typeof prev === 'number' && prev !== current) sourceDeltas.set(sourceKey(s), current - prev);
-    });
-    sourceCountBaseline.clear();
-    subSummaries.forEach(s => {
-      if (!s.disabled) sourceCountBaseline.set(sourceKey(s), Number(s.total) || 0);
-    });
-
-    if (subSummaries.length > 0 && logger) {
-      const renderBranch = (s, isLast) => {
-        const branch = isLast ? '└──' : '├──';
-        if (s.disabled) {
-          return `${branch} ${ICONS.DISABLED}${s.tag ? ` [${s.tag}]` : ''}：订阅${TERMS.DISABLED}（跳过回源）`;
-        }
-        if (s.failed) {
-          const expiryLabel = { expired: '已失效', 'stale-expired': '已失效', cutoff: '已停用', 'stale-cutoff': '已停用' }[s.terminalKind];
-          return `${branch} ${buildSubscriptionStateLine({ ...s, expiryLabel })}`;
-        }
-        const origin = describeOrigin(s.origin);
-        const details = [`来源：${origin.label}`];
-        if (s.filtered > 0) details.push(`过滤 ${s.filtered} 说明节点`);
-        if (s.synth > 0) details.push(`合成 ${s.synth} 看板`);
-        if (s.stripped > 0) details.push(`🛡️ 剥离 ${s.stripped} 越权`);
-        const delta = sourceDeltas.get(sourceKey(s));
-        if (typeof delta === 'number') details.push(`较上次 ${delta > 0 ? '+' : ''}${delta}`);
-        const detailStr = `（${details.join(' · ')}）`;
-        const singleNode = s.type === 'uri' || s.origin === 'direct';
-        const namePart = singleNode ? `${s.nameHint}${s.tag ? ` [${s.tag}]` : ''}` : `[${s.tag}]`;
-        return `${branch} ${origin.icon} ${namePart}：${s.total} 个节点${detailStr}`;
-      };
-      const renderBranches = list => list.map((s, idx) => renderBranch(s, idx === list.length - 1));
-
-      if (allSnapshotReuse) {
-        if (typeof logger.debug === 'function') {
-          logger.debug([
-            `📡 全部订阅源${TERMS.SNAPSHOT}，未发起${TERMS.FETCH}（${subSummaries.length} 个源）：`,
-            ...subSummaries.map((s, idx) =>
-              `${idx === subSummaries.length - 1 ? '└──' : '├──'} ${ICONS.SNAPSHOT} [${s.tag}]：${s.total} 个节点（来源：${TERMS.SNAPSHOT}）`)
-          ].join('\n'));
-        }
-      } else {
-        const counts = { fetch: 0, snapshot: 0, stale: 0, single: 0, file: 0, failed: 0, disabled: 0 };
-        subSummaries.forEach(s => {
-          if (s.disabled) counts.disabled++;
-          else if (s.failed) counts.failed++;
-          else if (s.stale) counts.stale++;
-          else if (s.type === 'uri' || s.origin === 'direct') counts.single++;
-          else if (s.origin === 'file') counts.file++;
-          else if (s.cached) counts.snapshot++;
-          else counts.fetch++;
-        });
-        const summaryParts = [
-          ['fetch', '回源'], ['snapshot', '复用快照'], ['stale', '降级复用'],
-          ['single', '单节点'], ['file', '本地文件'], ['failed', '失败'], ['disabled', '已禁用']
-        ].filter(([key]) => counts[key] > 0).map(([key, label]) => `${label} ${counts[key]}`);
-        // 异常源（失败 / 降级复用）与节点数变化源逐条展开；禁用源是用户意图，其余明细留在 debug
-        const expanded = subSummaries.filter(s => !s.disabled && (s.failed || s.stale || sourceDeltas.has(sourceKey(s))));
-        logger.info([
-          `📡 订阅源解析完成（${subSummaries.length} 个源 · 共 ${totalNodes} 个节点）：${summaryParts.join(' · ')}`,
-          ...renderBranches(expanded)
-        ].join('\n'));
-        if (typeof logger.debug === 'function') {
-          logger.debug([`📡 订阅源明细（${subSummaries.length} 个源）：`, ...renderBranches(subSummaries)].join('\n'));
-        }
-      }
+    // 变化感知：与上一轮基线比较各源节点数（仅用于日志展开），随后输出汇总树
+    const sourceDeltas = collectSourceCountDeltas(sink.subSummaries);
+    if (sink.subSummaries.length > 0 && logger) {
+      logSourceSummaries(sink.subSummaries, sourceDeltas, logger);
     }
 
-    // 仅在多订阅 (>=2 个有流量的有效源) 且启用看板时，在最顶部注入一组「全局总额」配对节点（流量 + 到期）
-    const activeSubsWithTraffic = collectedSubInfos.filter(s => !s.expired && s.total > 0);
-    if (enableDashboard && activeSubsWithTraffic.length > 1) {
-      // 此处仅取聚合数值用于注入全局看板；「过期订阅跳过流量聚合」告警统一由最终配置组装输出一次
-      const agg = typeof dsh.aggregateSubscriptions === 'function'
-        ? dsh.aggregateSubscriptions(collectedSubInfos, { expireAggregation: userConfig.expireAggregation, logger, warnExpiredSubs: false })
-        : null;
-      if (agg && agg.globalTotal > 0 && typeof dsh.buildGlobalDashboardNodes === 'function') {
-        const topNodes = dsh.buildGlobalDashboardNodes({
-          globalUpload: agg.globalUpload,
-          globalDownload: agg.globalDownload,
-          globalTotal: agg.globalTotal,
-          globalExpire: agg.globalExpire,
-          expireAggregation: userConfig.expireAggregation,
-          cutoffHours: expireCutoffHours,
-          timeZone: displayTimeZone
-        });
-        if (topNodes && topNodes.length > 0) {
-          topNodes.forEach(n => logger.debug(`📊 [全局看板] 「${n.name}」`));
-          sourceSkeleton.proxies.unshift(...topNodes);
-        }
-      }
-    }
+    // 全局总额看板注入（多订阅且启用看板时）
+    injectGlobalDashboardNodes(sink, ctx);
   } else {
     // 零订阅与「有订阅但解析出 0 节点」等价：按空节点集继续走完策略层，
     // 由拓扑装配收敛为无节点分流配置，而不是在中途中断流水线。
     if (logger) logger.debug('未配置订阅：按空节点集继续执行（无节点分流模式）');
   }
 
+  const { usableSubCount, hasFailedSub, hasTerminalFailure } = deriveHealthStatuses(sink.subStatuses);
+
   // 2 列网格对齐：看板节点按「到期 + 流量」成对排列，状态类节点统一置底
-  sourceSkeleton.proxies = sortDashboardNodes(sourceSkeleton.proxies);
+  sink.sourceSkeleton.proxies = dsh.sortDashboardNodes(sink.sourceSkeleton.proxies);
 
   // 3. 节点域名解析器归属决议：先收集全部订阅候选，再做一次全局冲突决议，
   //    最后才生成映射。冲突域名整体退出映射（不 union、不按顺序择一），
@@ -1086,13 +1174,13 @@ async function processSubscriptionSources({ subscriptions, userConfig = {}, opti
   }
 
   return {
-    sourceSkeleton,
+    sourceSkeleton: sink.sourceSkeleton,
     dnsAssets,
-    collectedSubInfos,
+    collectedSubInfos: sink.collectedSubInfos,
     hasFailedSub,
     hasTerminalFailure,
-    perSubCounts,
-    subStatuses,
+    perSubCounts: sink.perSubCounts,
+    subStatuses: sink.subStatuses,
     usableSubCount
   };
 }
