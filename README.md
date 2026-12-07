@@ -6,12 +6,14 @@
 
 [![License](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Mihomo](https://img.shields.io/badge/Core-Mihomo-orange)](https://github.com/MetaCubeX/mihomo)
-[![Version](https://img.shields.io/badge/Version-v4.0.0--beta.1-9cf)](https://github.com/XiaoM-OVO/Mihomo-Toolkit/releases)
+[![Version](https://img.shields.io/badge/Version-v4.0.0-blue)](https://github.com/XiaoM-OVO/Mihomo-Toolkit/releases)
 [![CI](https://github.com/XiaoM-OVO/Mihomo-Toolkit/actions/workflows/ci.yml/badge.svg)](https://github.com/XiaoM-OVO/Mihomo-Toolkit/actions/workflows/ci.yml)
 
 「 **自动清洗 · 物理去重 · 动态拓扑 · 容灾兜底** 」
 
-> 💡 **公开测试版 · `v4.0.0-beta.1`**：核心架构与声明式策略 DSL 已全面冻结并闭环（Milestone 1–3 完成，进入 Beta 演进与收尾），整体功能完备且通过全量场景测试。开发进展与演进规划请参阅 [开发路线图 (ROADMAP.md)](ROADMAP.md)。
+> 💡 **正式版 · `v4.0.0`**：统一内核与声明式策略 DSL 已冻结，Milestone 1–4 全部闭环，全量测试与 CI 覆盖 Node 22 / 24 / 26。变更记录见 [CHANGELOG.md](CHANGELOG.md)，演进规划见 [开发路线图 (ROADMAP.md)](ROADMAP.md)。
+>
+> 🧩 **与 3.x 单脚本线并列**：v4 是独立的 Node.js 进程（CLI / 常驻服务），与客户端内运行的 3.x 脚本**不是升级关系、无需迁移**；3.x 用户继续使用 [standalone/](standalone/) 下的脚本即可，两条线各自独立发版。
 >
 > 📦 **内核要求**：节点域名专属 DNS 映射依赖 `dns.proxy-server-nameserver-policy`，需要 Mihomo **≥ v1.19.21**（推荐最新稳定版）。
 
@@ -32,6 +34,7 @@
 - [🔐 安全模型与信任边界](#-安全模型与信任边界)
 - [🏗️ 系统架构与分层导览](#️-系统架构与分层导览)
 - [🗺️ 开发路线与演进规划](#️-开发路线与演进规划)
+- [📝 更新日志 (CHANGELOG.md)](CHANGELOG.md)
 - [❓ 常见问题 (FAQ)](#-常见问题-faq)
 - [📜 鸣谢与声明](#-鸣谢与声明)
 
@@ -393,7 +396,7 @@ enableCoreOptimize: true         # 开启客户端指纹伪装与 TCP 并发优�
 - 🟢 **Milestone 1 (v2.0-Alpha)**：已闭环 —— 稳定性加固与核心债务清零（优先级倒挂、SSRF 穿透、IO 反向依赖、协议截断）；
 - 🟡 **Milestone 2 (v2.0-Beta)**：已闭环 —— 优雅停机、DNS 并发流控、CLI `--dry-run`；
 - 🔵 **Milestone 3 (v4.0.0-alpha)**：已闭环 —— 声明式策略拓扑 DSL 收口（`groups` + `routing` 两表、方向限定）、配置解耦与直连建连期 IP Pinning；
-- 🟣 **Milestone 4 (v4.0-GA)**：正式发版 —— main 合流、默认产物基线锁定与迁移说明（不再扩展新功能面）。
+- 🟣 **Milestone 4 (v4.0-GA)**：已闭环 —— `v4.0.0` 正式发版、默认产物基线锁定、单文件脚本资产分发；两条版本线并列维护，不做迁移收编（不再扩展新功能面）。
 
 > 📋 **详细任务跟踪**：47 项审查排查出的技术债务明细见 [技术债务归档](docs/history/debt-resolved.md)，里程碑规划见 [开发路线图](ROADMAP.md)；历史决策与实施记录见 [docs/ 索引](docs/README.md)。
 
