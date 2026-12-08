@@ -78,13 +78,24 @@ function resolveIconUrl(iconFile, repo, userConfig = {}) {
 }
 
 /**
- * 组装全量映射表 (emojiMap 与 iconMap)
+ * 地区/大洲定义批次登记：两类条目同构（groupName + emoji 前缀图标 + koolson 仓库），
+ * 图标缺省 Global.png，clean/full 双键挂载同一图标 URL。
  */
-function buildPresentationMaps(userConfig = {}, registries = {}) {
-  const emojiMap = {};
-  const iconMap = {};
+function registerIconPrefixedDefs(defs, emojiMap, iconMap, userConfig) {
+  defs.forEach(def => {
+    if (def.groupName && def.icon) {
+      const cleanName = def.groupName;
+      const fullName = `${def.icon} ${cleanName}`;
+      emojiMap[cleanName] = fullName;
+      const url = resolveIconUrl(def.iconFile || 'Global.png', 'koolson', userConfig);
+      iconMap[cleanName] = url;
+      iconMap[fullName] = url;
+    }
+  });
+}
 
-  // 1. 骨架组
+/** 1. 骨架组登记：`emoji + 纯净名` 作展示名，图标按骨架表声明的仓库解析，clean/full 双键挂载 */
+function registerSkeletonGroups(emojiMap, iconMap, userConfig) {
   for (const [cleanName, def] of Object.entries(SKELETON_GROUPS)) {
     const fullName = `${def.emoji} ${cleanName}`;
     emojiMap[cleanName] = fullName;
@@ -92,20 +103,11 @@ function buildPresentationMaps(userConfig = {}, registries = {}) {
     iconMap[cleanName] = url;
     iconMap[fullName] = url;
   }
+}
 
-  // 2. 地区与大洲
-  getEnhancedRegionDefs().forEach(r => {
-    if (r.groupName && r.icon) {
-      const cleanName = r.groupName;
-      const fullName = `${r.icon} ${cleanName}`;
-      emojiMap[cleanName] = fullName;
-
-      const iconFile = r.iconFile || 'Global.png';
-      const url = resolveIconUrl(iconFile, 'koolson', userConfig);
-      iconMap[cleanName] = url;
-      iconMap[fullName] = url;
-    }
-  });
+/** 2. 地区与大洲登记（条目同构，共用同一批次投影），其间兜底补齐「中国节点」别名 */
+function registerRegionAndContinentGroups(emojiMap, iconMap, userConfig) {
+  registerIconPrefixedDefs(getEnhancedRegionDefs(), emojiMap, iconMap, userConfig);
 
   // 兜底补齐：中国节点别名映射到大陆节点
   const cnEmoji = '🇨🇳';
@@ -114,22 +116,16 @@ function buildPresentationMaps(userConfig = {}, registries = {}) {
   iconMap['中国节点'] = cnIconUrl;
   iconMap[`${cnEmoji} 中国节点`] = cnIconUrl;
 
-  CONTINENT_DEFS.forEach(c => {
-    if (c.groupName && c.icon) {
-      const cleanName = c.groupName;
-      const fullName = `${c.icon} ${cleanName}`;
-      emojiMap[cleanName] = fullName;
+  registerIconPrefixedDefs(CONTINENT_DEFS, emojiMap, iconMap, userConfig);
+}
 
-      const iconFile = c.iconFile || 'Global.png';
-      const url = resolveIconUrl(iconFile, 'koolson', userConfig);
-      iconMap[cleanName] = url;
-      iconMap[fullName] = url;
-    }
-  });
-
+/**
+ * 2.5-2.7 哈希 / 轮询负载均衡与家宽按地区派生组登记：
+ * 组名后缀来自地区/大洲元数据的统一派生规则（与 routing 目标白名单同源），
+ * 故在此按同一份清单补登记：emoji/both 模式追加徽标，icon 模式剥离并挂载图标。
+ */
+function registerDerivedLoadBalanceGroups(emojiMap, iconMap, userConfig) {
   // 2.5 哈希负载均衡组（enableRegionHashLB 派生）
-  // 组名后缀来自地区/大洲元数据的统一派生规则（与 routing 目标白名单同源），
-  // 故在此按同一份清单补登记：emoji/both 模式追加 ⚖️ 徽标，icon 模式剥离并挂载图标。
   const hashLbIconUrl = resolveIconUrl('Roundrobin.png', 'orz', userConfig);
   for (const cleanName of getHashLbGroupNames()) {
     const fullName = `⚖️ ${cleanName}`;
@@ -155,8 +151,13 @@ function buildPresentationMaps(userConfig = {}, registries = {}) {
     iconMap[cleanName] = resiRegionIconUrl;
     iconMap[fullName] = resiRegionIconUrl;
   }
+}
 
-  // 3. 业务服务注册表 (AI, Streaming, Dev, System, 聚合组及专项组等)
+/**
+ * 解析生效注册表：显式传入的 registries 优先，其次用户目录投影 (catalog.toRegistries)，
+ * 再次用户自带 registries 字典，最后回落出厂目录构建（失败时降级为空表）。
+ */
+function resolveEffectiveRegistries(userConfig, registries) {
   let effectiveRegistries = (registries && Object.keys(registries).length > 0) ? registries : null;
   if (!effectiveRegistries && userConfig.catalog && typeof userConfig.catalog.toRegistries === 'function') {
     effectiveRegistries = userConfig.catalog.toRegistries();
@@ -172,9 +173,16 @@ function buildPresentationMaps(userConfig = {}, registries = {}) {
       effectiveRegistries = {};
     }
   }
+  return effectiveRegistries;
+}
 
-  // 确保聚合组与专项组元数据保底挂载 (如外部传入了精简的自定义 registries 字典)
+/**
+ * 聚合组与专项组元数据保底挂载 (如外部传入了精简的自定义 registries 字典)：
+ * 展示名取 fullName / uiIcon 前缀投影，图标显式 iconUrl 优先、其次 def.icon 解析。
+ */
+function registerAggregatesAndSpecialized(effectiveRegistries, emojiMap, iconMap, userConfig) {
   const { SPECIAL_SERVICES } = require('../config/catalog');
+
   const aggregateSources = effectiveRegistries.aggregates || {};
   for (const [cleanName, def] of Object.entries(aggregateSources)) {
     const fullName = def.fullName || (def.uiIcon ? `${def.uiIcon} ${cleanName}` : cleanName);
@@ -200,10 +208,15 @@ function buildPresentationMaps(userConfig = {}, registries = {}) {
       iconMap[fullName] = iconUrl;
     }
   }
+}
 
+/**
+ * 分类服务条目登记：aggregates / specialized / groups 与分类投影同源，
+ * 展示信息已由上方各自的投影给出；其中 groups 是「可引用组目录」，
+ * 其条目与分类条目完全同构，重复处理只会引入歧义，故一并跳过。
+ */
+function registerCategoryServices(effectiveRegistries, emojiMap, iconMap) {
   for (const [catName, catServices] of Object.entries(effectiveRegistries)) {
-    // aggregates / specialized / groups 与分类投影同源，展示信息已由上方各自的投影给出；
-    // 其中 groups 是「可引用组目录」，其条目与分类条目完全同构，重复处理只会引入歧义。
     if (catName === 'aggregates' || catName === 'specialized' || catName === 'groups') continue;
     if (catServices && typeof catServices === 'object') {
       Object.values(catServices).forEach(item => {
@@ -220,9 +233,10 @@ function buildPresentationMaps(userConfig = {}, registries = {}) {
       });
     }
   }
+}
 
-  // 4. 用户全局组图标与 Emoji 自定义覆盖 (groupIcons)
-  const explicitIcons = new Set();
+/** 4. 用户全局组图标与 Emoji 自定义覆盖 (groupIcons)：显式声明图标的组登记进 explicitIcons */
+function applyGroupIconOverrides(userConfig, emojiMap, iconMap, explicitIcons) {
   if (userConfig.groupIcons && typeof userConfig.groupIcons === 'object') {
     for (const [declaredName, iconConf] of Object.entries(userConfig.groupIcons)) {
       if (!declaredName || !iconConf) continue;
@@ -267,8 +281,10 @@ function buildPresentationMaps(userConfig = {}, registries = {}) {
       }
     }
   }
+}
 
-  // 5. 声明式策略组 (groups) 图标与 Emoji 注册 (防双重 Emoji 拼接)
+/** 5. 声明式策略组 (groups) 图标与 Emoji 注册 (防双重 Emoji 拼接)，显式图标登记进 explicitIcons */
+function registerDeclaredGroupDecorations(userConfig, emojiMap, iconMap, explicitIcons) {
   if (Array.isArray(userConfig.groups)) {
     for (const g of userConfig.groups) {
       if (!g || !g.name) continue;
@@ -297,6 +313,42 @@ function buildPresentationMaps(userConfig = {}, registries = {}) {
       }
     }
   }
+}
+
+/**
+ * 组装全量映射表 (emojiMap 与 iconMap)
+ *
+ * 各阶段按登记顺序写入：骨架组 → 地区/大洲 → 派生负载均衡与家宽组 →
+ * 业务服务注册表 → 用户 groupIcons 覆盖 → 声明式 groups 注册；
+ * 用户显式声明的图标 (explicitIcons) 由后两个阶段累积。
+ * @param {object} [userConfig={}] 用户全局配置
+ * @param {object} [registries={}] 服务注册表
+ * @returns {{ emojiMap: object, iconMap: object, explicitIcons: Set<string> }}
+ */
+function buildPresentationMaps(userConfig = {}, registries = {}) {
+  const emojiMap = {};
+  const iconMap = {};
+  const explicitIcons = new Set();
+
+  // 1. 骨架组
+  registerSkeletonGroups(emojiMap, iconMap, userConfig);
+
+  // 2. 地区与大洲
+  registerRegionAndContinentGroups(emojiMap, iconMap, userConfig);
+
+  // 2.5-2.7 哈希 / 轮询负载均衡与家宽按地区派生组
+  registerDerivedLoadBalanceGroups(emojiMap, iconMap, userConfig);
+
+  // 3. 业务服务注册表 (AI, Streaming, Dev, System, 聚合组及专项组等)
+  const effectiveRegistries = resolveEffectiveRegistries(userConfig, registries);
+  registerAggregatesAndSpecialized(effectiveRegistries, emojiMap, iconMap, userConfig);
+  registerCategoryServices(effectiveRegistries, emojiMap, iconMap);
+
+  // 4. 用户全局组图标与 Emoji 自定义覆盖 (groupIcons)
+  applyGroupIconOverrides(userConfig, emojiMap, iconMap, explicitIcons);
+
+  // 5. 声明式策略组 (groups) 图标与 Emoji 注册 (防双重 Emoji 拼接)
+  registerDeclaredGroupDecorations(userConfig, emojiMap, iconMap, explicitIcons);
 
   return { emojiMap, iconMap, explicitIcons };
 }
