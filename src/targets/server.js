@@ -213,141 +213,61 @@ function resolveRequestHosts({ rawHost, allowedHosts = [], boundLoopback = true,
   return { hosts: candidates, rejected: [], reason: null };
 }
 
-function startServer(options = {}) {
-  const PORT = options.port !== undefined ? options.port : (process.env.PORT || 3000);
-  // 默认仅监听回环：常驻服务承载「可发起外部请求 + 可读取本地订阅文件」的能力，
-  // 默认暴露到全网卡会让局域网/公网直接获得一个开放订阅中继。
-  const HOST = options.host || process.env.HOST || '127.0.0.1';
-  const CONFIG_PATH = options.configPath || process.env.CONFIG_PATH || path.resolve(process.cwd(), 'config.yaml');
+// ─── 配置装载与热重载 ──────────────────────────────────────────────────────
 
-  /**
-   * 解析配置文件内容并展开包含片段与挂载路径
-   */
-  function parseConfigContent(content, configPath) {
-    const parsed = (configPath.endsWith('.yaml') || configPath.endsWith('.yml'))
-      ? (yaml.parse(content) || {})
-      : JSON.parse(content);
-    const absolutized = absolutizeMountPaths(parsed, path.dirname(configPath));
-    return expandIncludes(absolutized, path.dirname(configPath));
+/**
+ * 解析配置文件内容并展开包含片段与挂载路径
+ */
+function parseConfigContent(content, configPath) {
+  const parsed = (configPath.endsWith('.yaml') || configPath.endsWith('.yml'))
+    ? (yaml.parse(content) || {})
+    : JSON.parse(content);
+  const absolutized = absolutizeMountPaths(parsed, path.dirname(configPath));
+  return expandIncludes(absolutized, path.dirname(configPath));
+}
+
+/**
+ * 读取本地配置文件。
+ *
+ * 两点与旧行为不同：
+ *   1. 外挂配置路径（servicesConfigFile 等）以**配置文件所在目录**为基准转绝对路径，
+ *      否则服务从别的工作目录启动时相对路径会静默失效；
+ *   2. 解析失败**抛出**，由调用方决定是致命（启动）还是保住上一份有效配置（热重载），
+ *      不再用 `catch (e) {}` 把错误吞掉。
+ */
+function readLocalConfig(configPath) {
+  if (!fs.existsSync(configPath)) return {};
+  const content = fs.readFileSync(configPath, 'utf-8');
+  return parseConfigContent(content, configPath);
+}
+
+/**
+ * 装载启动期配置快照；启动阶段配置即损坏时 fail-closed，直接拒绝带病启动（抛出）。
+ *
+ * @returns {{ localConfig: object, lastConfigMtime: number }}
+ */
+function loadInitialConfigState(options, configPath) {
+  if (!fs.existsSync(configPath)) return { localConfig: {}, lastConfigMtime: 0 };
+  try {
+    const stat = fs.statSync(configPath);
+    const localConfig = readLocalConfig(configPath);
+    return { localConfig, lastConfigMtime: stat.mtimeMs };
+  } catch (e) {
+    const message = `❌ 配置文件无法解析：${configPath}：${e.message}`;
+    if (options.logger && typeof options.logger.error === 'function') {
+      options.logger.error(message);
+    } else {
+      console.error(message);
+    }
+    throw e;
   }
+}
 
-  /**
-   * 读取本地配置文件。
-   *
-   * 两点与旧行为不同：
-   *   1. 外挂配置路径（servicesConfigFile 等）以**配置文件所在目录**为基准转绝对路径，
-   *      否则服务从别的工作目录启动时相对路径会静默失效；
-   *   2. 解析失败**抛出**，由调用方决定是致命（启动）还是保住上一份有效配置（热重载），
-   *      不再用 `catch (e) {}` 把错误吞掉。
-   */
-  function readLocalConfig() {
-    if (!fs.existsSync(CONFIG_PATH)) return {};
-    const content = fs.readFileSync(CONFIG_PATH, 'utf-8');
-    return parseConfigContent(content, CONFIG_PATH);
-  }
-
-  let localConfig = {};
-  let lastConfigMtime = 0;
-  if (fs.existsSync(CONFIG_PATH)) {
-    try {
-      const stat = fs.statSync(CONFIG_PATH);
-      localConfig = readLocalConfig();
-      lastConfigMtime = stat.mtimeMs;
-    } catch (e) {
-      // 启动阶段配置即损坏：fail-closed，直接拒绝带病启动
-      if (options.logger && typeof options.logger.error === 'function') {
-        options.logger.error(`❌ 配置文件无法解析：${CONFIG_PATH}：${e.message}`);
-      } else {
-        console.error(`❌ 配置文件无法解析：${CONFIG_PATH}：${e.message}`);
-      }
-      throw e;
-    }
-  }
-
-  let reloadFlight = null;
-
-  /**
-   * 安全获取或热重载配置文件。
-   * 包含：
-   * 1. 单飞并发控制 (Single-flight)：并发请求共享重载 Promise，避免重复读盘与解析；
-   * 2. 防抖与写盘中间态容错：对 0 字节、未写完的内容进行微小延迟重试 (最多 2 次，每次 60ms)；
-   * 3. 稳健降级：重试耗尽后若依然无法解析，保留上一份正常配置并记录错误日志。
-   */
-  async function getOrReloadConfig() {
-    if (!fs.existsSync(CONFIG_PATH)) {
-      return localConfig;
-    }
-
-    let stat;
-    try {
-      stat = await fs.promises.stat(CONFIG_PATH);
-    } catch {
-      return localConfig;
-    }
-
-    if (stat.mtimeMs === lastConfigMtime) {
-      return localConfig;
-    }
-
-    if (reloadFlight) {
-      return reloadFlight;
-    }
-
-    reloadFlight = (async () => {
-      const MAX_RETRIES = 2;
-      const RETRY_DELAY_MS = 60;
-      let lastErr = null;
-
-      for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-        try {
-          const statNow = await fs.promises.stat(CONFIG_PATH);
-          // 0 字节防抖：若原配置非空但当前文件大小为 0，大概率是编辑器清空重写阶段
-          if (statNow.size === 0 && localConfig && Object.keys(localConfig).length > 0) {
-            throw new Error('配置文件大小为 0 字节 (疑似编辑器正在写入中)');
-          }
-
-          const raw = await fs.promises.readFile(CONFIG_PATH, 'utf-8');
-          if (!raw.trim() && localConfig && Object.keys(localConfig).length > 0) {
-            throw new Error('配置文件内容为空 (疑似未写完)');
-          }
-
-          const parsed = parseConfigContent(raw, CONFIG_PATH);
-
-          // 结构完整性防御：如果原配置包含 subscriptions，但解析结果完全无 subscriptions 且文件极短
-          if (Array.isArray(localConfig.subscriptions) && localConfig.subscriptions.length > 0 &&
-              (!parsed.subscriptions || (Array.isArray(parsed.subscriptions) && parsed.subscriptions.length === 0 && statNow.size < 60))) {
-            if (attempt < MAX_RETRIES) {
-              throw new Error('配置文件 subscriptions 结构疑似未写完');
-            }
-          }
-
-          localConfig = parsed;
-          lastConfigMtime = statNow.mtimeMs;
-          serverLogger.info('🔄 配置文件变动，已平滑重载');
-          return localConfig;
-        } catch (err) {
-          lastErr = err;
-          if (attempt < MAX_RETRIES) {
-            await new Promise(r => { setTimeout(r, RETRY_DELAY_MS); });
-          }
-        }
-      }
-
-      // 重试耗尽后仍无法正常解析：更新 mtime 避免后续每个请求都反复进入重试延时
-      try {
-        const fallbackStat = await fs.promises.stat(CONFIG_PATH);
-        lastConfigMtime = fallbackStat.mtimeMs;
-      } catch (_) {}
-
-      serverLogger.error(`❌ 配置文件热重载失败（保留上一份有效配置）：${lastErr?.message || lastErr}`);
-      return localConfig;
-    })().finally(() => {
-      reloadFlight = null;
-    });
-
-    return reloadFlight;
-  }
-
+/**
+ * 创建服务日志器：注入的 options.logger（须支持 child）优先，否则按
+ * 测试环境静音约定与 debug / silent / logLevel 开关、环境变量推导日志级别。
+ */
+function createServerLogger(options, localConfig) {
   const isTest = (
     process.env.NODE_ENV === 'test' ||
     Boolean(process.env.NODE_TEST_CONTEXT) ||
@@ -356,7 +276,7 @@ function startServer(options = {}) {
   const envLogLevel = process.env.LOG_LEVEL || (process.env.DEBUG ? 'debug' : '');
   const defaultLogLevel = (isTest && !envLogLevel) ? 'silent' : 'info';
 
-  const serverLogger = (options.logger && typeof options.logger.child === 'function')
+  return (options.logger && typeof options.logger.child === 'function')
     ? options.logger
     : createLogger({
         tag: 'Server',
@@ -366,554 +286,778 @@ function startServer(options = {}) {
               ? 'silent'
               : (options.logLevel || localConfig.logLevel || envLogLevel || defaultLogLevel))
       });
+}
 
-  // 安全姿态：监听面是否回环 + 启动时是否已配置鉴权
-  const BOUND_LOOPBACK = isLoopbackHost(HOST);
-  const authTokenAtStartup = process.env.AUTH_TOKEN || localConfig.authToken || '';
-  const MAX_CONCURRENT_BUILDS = Number(localConfig.maxConcurrentBuilds) > 0
-    ? Number(localConfig.maxConcurrentBuilds)
-    : 8;
-  let activeBuilds = 0;
-  // 请求访问日志序号：用于把「收到 / 完成」成对关联，避免并发请求日志交错后无法匹配
-  let requestSeq = 0;
-  // 并发过载拒绝属于持续性事件，沿用审计去重规范：首次 warn，重复降级 debug
-  const overloadAuditGate = createRepeatGate(50);
-  const lastRefreshTimes = new Map();
-
-  // 最近一次构建的订阅健康快照：供 /healthz 输出订阅连通度（避免暴露逐条 URL 明文与错误细节）
-  const buildHealth = {
-    lastBuildAt: 0,
-    lastBuildOk: false,
-    hasFailedSub: false,
-    hasTerminalFailure: false,
-    degraded: false,
-    usableSubCount: 0,
-    failedSubCount: 0,
-    staleSubCount: 0,
-    // 仅保留订阅标识用于交付期降级提示，绝不携带 URL
-    failedTags: [],
-    staleTags: []
-  };
-  const recordBuildHealth = (outcome = {}) => {
-    buildHealth.lastBuildAt = Date.now();
-    buildHealth.hasFailedSub = outcome.hasFailedSub === true;
-    buildHealth.hasTerminalFailure = outcome.hasTerminalFailure === true;
-    buildHealth.degraded = outcome.degraded === true;
-    buildHealth.usableSubCount = Number.isFinite(outcome.usableSubCount) ? outcome.usableSubCount : 0;
-    buildHealth.failedTags = Array.isArray(outcome.failedTags) ? outcome.failedTags.filter(t => typeof t === 'string' && t.trim()) : [];
-    buildHealth.staleTags = Array.isArray(outcome.staleTags) ? outcome.staleTags.filter(t => typeof t === 'string' && t.trim()) : [];
-    buildHealth.failedSubCount = buildHealth.failedTags.length;
-    buildHealth.staleSubCount = buildHealth.staleTags.length;
-    buildHealth.lastBuildOk = !buildHealth.hasFailedSub && !buildHealth.hasTerminalFailure;
-  };
-
-  // 共享刷新锁：防止后台预热与后台定时轮询任务重叠或相互踩踏
-  let isBackgroundRefreshing = false;
-
-  /**
-   * 共享后台执行器：为启动预热与定时轮询提供统一的防重叠互斥保护
-   * @param {string} triggerName 触发源标识 (Warmup | Cron)
-   * @param {string} logMessage 启动日志说明
-   */
-  async function runGuardedBackgroundRefresh(triggerName, logMessage) {
-    if (isBackgroundRefreshing) {
-      serverLogger.warn(`⏳ 上一轮后台刷新未结束，跳过本轮 [${triggerName}]`);
-      return false;
-    }
-
-    isBackgroundRefreshing = true;
-    const taskLogger = serverLogger.child(triggerName);
-
-    try {
-      if (logMessage) taskLogger.info(logMessage);
-      let published = false;
-      let hasFailedSub = false;
-      const isWarmup = triggerName === 'Warmup';
-
-      const currentConfig = await getOrReloadConfig();
-      await buildProfile(currentConfig, {
-        production: true,
-        forceRefresh: true,
-        // 预热只做「原始订阅快照」（L1）：此时没有真实请求，无需为任何 Host 生成交付视图；
-        // 客户端首次请求命中新鲜 L1 后只做一次内容组装，产物与 Host 无关、可被后续请求复用。
-        fetchOnly: isWarmup,
-        logger: taskLogger,
-        onBuildOutcome: (outcome) => {
-          published = !!outcome?.published;
-          hasFailedSub = !!outcome?.hasFailedSub;
-          recordBuildHealth(outcome);
-        }
-      });
-
-      if (isWarmup) {
-        if (hasFailedSub) {
-          taskLogger.warn('⚠️ 订阅快照预热完成，但部分订阅不可用');
-        } else {
-          taskLogger.info('✨ 订阅快照预热完成');
-        }
-      } else {
-        if (published && hasFailedSub) {
-          taskLogger.warn('⚠️ 后台定时更新完成，部分订阅不可用，已发布降级缓存');
-        } else if (published) {
-          taskLogger.info('✅ 后台定时更新完成，新缓存已就绪');
-        } else {
-          taskLogger.warn('⚠️ 后台定时更新结束，未发布新缓存（保留旧缓存）：全部订阅不可用或写入被拦截');
-        }
-      }
-      return true;
-    } catch (err) {
-      if (triggerName === 'Warmup') {
-        taskLogger.warn(`⚠️ 初始缓存预热失败（不影响服务运行）：${err.message}`);
-      } else {
-        taskLogger.warn(`⚠️ 后台定时更新异常（保留当前有效缓存）：${err.message}`);
-      }
-      return false;
-    } finally {
-      isBackgroundRefreshing = false;
-    }
+/**
+ * 安全获取或热重载配置文件（读写 ctx.configState：localConfig / lastConfigMtime / reloadFlight）。
+ * 包含：
+ * 1. 单飞并发控制 (Single-flight)：并发请求共享重载 Promise，避免重复读盘与解析；
+ * 2. 防抖与写盘中间态容错：对 0 字节、未写完的内容进行微小延迟重试 (最多 2 次，每次 60ms)；
+ * 3. 稳健降级：重试耗尽后若依然无法解析，保留上一份正常配置并记录错误日志。
+ *
+ * @returns {Promise<object>} 当前生效的配置对象（即 ctx.configState.localConfig）
+ */
+async function getOrReloadConfig(ctx) {
+  const { configPath, configState, serverLogger } = ctx;
+  if (!fs.existsSync(configPath)) {
+    return configState.localConfig;
   }
 
-  let isShuttingDown = false;
-  let shutdownPromise = null;
+  let stat;
+  try {
+    stat = await fs.promises.stat(configPath);
+  } catch {
+    return configState.localConfig;
+  }
 
-  const server = http.createServer(async (req, res) => {
-    const reqUrl = new URL(req.url, `http://localhost:${PORT}`);
+  if (stat.mtimeMs === configState.lastConfigMtime) {
+    return configState.localConfig;
+  }
+
+  if (configState.reloadFlight) {
+    return configState.reloadFlight;
+  }
+
+  configState.reloadFlight = (async () => {
+    const MAX_RETRIES = 2;
+    const RETRY_DELAY_MS = 60;
+    let lastErr = null;
+
+    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+      try {
+        const statNow = await fs.promises.stat(configPath);
+        // 0 字节防抖：若原配置非空但当前文件大小为 0，大概率是编辑器清空重写阶段
+        if (statNow.size === 0 && configState.localConfig && Object.keys(configState.localConfig).length > 0) {
+          throw new Error('配置文件大小为 0 字节 (疑似编辑器正在写入中)');
+        }
+
+        const raw = await fs.promises.readFile(configPath, 'utf-8');
+        if (!raw.trim() && configState.localConfig && Object.keys(configState.localConfig).length > 0) {
+          throw new Error('配置文件内容为空 (疑似未写完)');
+        }
+
+        const parsed = parseConfigContent(raw, configPath);
+
+        // 结构完整性防御：如果原配置包含 subscriptions，但解析结果完全无 subscriptions 且文件极短
+        if (Array.isArray(configState.localConfig.subscriptions) && configState.localConfig.subscriptions.length > 0 &&
+            (!parsed.subscriptions || (Array.isArray(parsed.subscriptions) && parsed.subscriptions.length === 0 && statNow.size < 60))) {
+          if (attempt < MAX_RETRIES) {
+            throw new Error('配置文件 subscriptions 结构疑似未写完');
+          }
+        }
+
+        configState.localConfig = parsed;
+        configState.lastConfigMtime = statNow.mtimeMs;
+        serverLogger.info('🔄 配置文件变动，已平滑重载');
+        return configState.localConfig;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < MAX_RETRIES) {
+          await new Promise(r => { setTimeout(r, RETRY_DELAY_MS); });
+        }
+      }
+    }
+
+    // 重试耗尽后仍无法正常解析：更新 mtime 避免后续每个请求都反复进入重试延时
+    try {
+      const fallbackStat = await fs.promises.stat(configPath);
+      configState.lastConfigMtime = fallbackStat.mtimeMs;
+    } catch (_) {}
+
+    serverLogger.error(`❌ 配置文件热重载失败（保留上一份有效配置）：${lastErr?.message || lastErr}`);
+    return configState.localConfig;
+  })().finally(() => {
+    configState.reloadFlight = null;
+  });
+
+  return configState.reloadFlight;
+}
+
+// ─── 构建健康快照与后台刷新 ────────────────────────────────────────────────
+
+/**
+ * 记录最近一次构建的订阅健康快照：供 /healthz 输出订阅连通度
+ * （避免暴露逐条 URL 明文与错误细节）。
+ *
+ * @param {object} buildHealth 健康快照累积容器（显式 sink）
+ * @param {object} [outcome] 引擎回报的构建结果元数据
+ */
+function recordBuildHealth(buildHealth, outcome = {}) {
+  buildHealth.lastBuildAt = Date.now();
+  buildHealth.hasFailedSub = outcome.hasFailedSub === true;
+  buildHealth.hasTerminalFailure = outcome.hasTerminalFailure === true;
+  buildHealth.degraded = outcome.degraded === true;
+  buildHealth.usableSubCount = Number.isFinite(outcome.usableSubCount) ? outcome.usableSubCount : 0;
+  buildHealth.failedTags = Array.isArray(outcome.failedTags) ? outcome.failedTags.filter(t => typeof t === 'string' && t.trim()) : [];
+  buildHealth.staleTags = Array.isArray(outcome.staleTags) ? outcome.staleTags.filter(t => typeof t === 'string' && t.trim()) : [];
+  buildHealth.failedSubCount = buildHealth.failedTags.length;
+  buildHealth.staleSubCount = buildHealth.staleTags.length;
+  buildHealth.lastBuildOk = !buildHealth.hasFailedSub && !buildHealth.hasTerminalFailure;
+}
+
+/**
+ * 共享后台执行器：为启动预热与定时轮询提供统一的防重叠互斥保护
+ * （共享刷新锁 ctx.runtime.isBackgroundRefreshing，防止后台预热与定时轮询重叠或相互踩踏）。
+ *
+ * @param {object} ctx 服务共享上下文
+ * @param {string} triggerName 触发源标识 (Warmup | Cron)
+ * @param {string} logMessage 启动日志说明
+ * @returns {Promise<boolean>} 本轮是否执行完成（被刷新锁跳过时返回 false）
+ */
+async function runGuardedBackgroundRefresh(ctx, triggerName, logMessage) {
+  const { serverLogger, buildHealth } = ctx;
+  if (ctx.runtime.isBackgroundRefreshing) {
+    serverLogger.warn(`⏳ 上一轮后台刷新未结束，跳过本轮 [${triggerName}]`);
+    return false;
+  }
+
+  ctx.runtime.isBackgroundRefreshing = true;
+  const taskLogger = serverLogger.child(triggerName);
+
+  try {
+    if (logMessage) taskLogger.info(logMessage);
+    let published = false;
+    let hasFailedSub = false;
+    const isWarmup = triggerName === 'Warmup';
+
+    const currentConfig = await getOrReloadConfig(ctx);
+    await buildProfile(currentConfig, {
+      production: true,
+      forceRefresh: true,
+      // 预热只做「原始订阅快照」（L1）：此时没有真实请求，无需为任何 Host 生成交付视图；
+      // 客户端首次请求命中新鲜 L1 后只做一次内容组装，产物与 Host 无关、可被后续请求复用。
+      fetchOnly: isWarmup,
+      logger: taskLogger,
+      onBuildOutcome: (outcome) => {
+        published = !!outcome?.published;
+        hasFailedSub = !!outcome?.hasFailedSub;
+        recordBuildHealth(buildHealth, outcome);
+      }
+    });
+
+    if (isWarmup) {
+      if (hasFailedSub) {
+        taskLogger.warn('⚠️ 订阅快照预热完成，但部分订阅不可用');
+      } else {
+        taskLogger.info('✨ 订阅快照预热完成');
+      }
+    } else {
+      if (published && hasFailedSub) {
+        taskLogger.warn('⚠️ 后台定时更新完成，部分订阅不可用，已发布降级缓存');
+      } else if (published) {
+        taskLogger.info('✅ 后台定时更新完成，新缓存已就绪');
+      } else {
+        taskLogger.warn('⚠️ 后台定时更新结束，未发布新缓存（保留旧缓存）：全部订阅不可用或写入被拦截');
+      }
+    }
+    return true;
+  } catch (err) {
+    if (triggerName === 'Warmup') {
+      taskLogger.warn(`⚠️ 初始缓存预热失败（不影响服务运行）：${err.message}`);
+    } else {
+      taskLogger.warn(`⚠️ 后台定时更新异常（保留当前有效缓存）：${err.message}`);
+    }
+    return false;
+  } finally {
+    ctx.runtime.isBackgroundRefreshing = false;
+  }
+}
+
+// ─── 订阅请求处理阶段：熔断 / 鉴权 / 构建输入 / 变体 / Host / 冷却 ─────────
+
+/** 参数化入口的统一拒绝响应（区分「管理员关闭」与「未加固的公网监听」） */
+function respondParamsForbidden(res, enableUrlParams) {
+  res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end(enableUrlParams
+    ? 'Forbidden: 该服务监听在非回环地址且未配置 authToken，已拒绝 ?url= / ?config= 参数请求。\n' +
+      '请在 config.yaml 中设置 authToken（或改用 127.0.0.1 监听）后重试。'
+    : 'Forbidden: URL params are disabled by enableUrlParams=false');
+}
+
+/**
+ * 构造访问日志用的脱敏请求地址：订阅 URL 只出现数量、token 固定打码、
+ * config 走 URL 脱敏，其余开关参数原样保留。
+ */
+function describeRequestUrl(reqUrl) {
+  let safeUrl = reqUrl.pathname;
+  const safeParams = [];
+  const subCount = reqUrl.searchParams.getAll('url').length;
+  if (subCount > 0) safeParams.push(`url=[${subCount} subscriptions]`);
+  if (reqUrl.searchParams.get('config')) safeParams.push(`config=${redactUrl(reqUrl.searchParams.get('config'))}`);
+  if (reqUrl.searchParams.has('token')) safeParams.push('token=***');
+  if (reqUrl.searchParams.has('debug')) safeParams.push(`debug=${reqUrl.searchParams.get('debug')}`);
+  if (reqUrl.searchParams.has('os')) safeParams.push(`os=${reqUrl.searchParams.get('os')}`);
+  if (reqUrl.searchParams.has('refresh')) safeParams.push(`refresh=${reqUrl.searchParams.get('refresh')}`);
+  else if (reqUrl.searchParams.has('force')) safeParams.push(`force=${reqUrl.searchParams.get('force')}`);
+  if (safeParams.length > 0) safeUrl += `?${safeParams.join('&')}`;
+  return safeUrl;
+}
+
+/**
+ * 并发上限熔断：单次构建会触发多个外部拉取与全量拓扑计算，不设限可被轻易打满。
+ * 并发过载拒绝属于持续性事件，沿用审计去重规范：首次 warn，重复降级 debug。
+ *
+ * @returns {boolean} true 表示已写出 503 响应，调用方应立即返回
+ */
+function rejectIfOverloaded(ctx, req, res, reqId) {
+  const localConfig = ctx.configState.localConfig;
+  const effectiveMaxConcurrent = Number(localConfig.maxConcurrentBuilds) > 0
+    ? Number(localConfig.maxConcurrentBuilds)
+    : ctx.maxConcurrentBuilds;
+  if (ctx.runtime.activeBuilds < effectiveMaxConcurrent) return false;
+
+  const seenTimes = ctx.overloadAuditGate('sub-overload');
+  const detail = `并发构建已达上限（${ctx.runtime.activeBuilds}/${effectiveMaxConcurrent}）（来自 ${resolveClientIp(req, normalizeProxyRules(localConfig.trustedProxies))}）`;
+  if (seenTimes > 1) {
+    ctx.serverLogger.debug(`⏳ 并发过载：重复拒绝 ${reqId}（第 ${seenTimes} 次 · ${detail}）`);
+  } else {
+    ctx.serverLogger.warn(`⏳ 并发过载：拒绝请求 ${reqId}（${detail}）`);
+  }
+  res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '5' });
+  res.end('Service Unavailable: too many concurrent builds, please retry later.');
+  return true;
+}
+
+/**
+ * 校验请求携带的 Token（?token= 优先于 Authorization: Bearer，恒定时间比较）。
+ * 校验失败时输出拒绝日志并写出 401 响应。
+ *
+ * @returns {string|null} 拒绝原因；null 表示鉴权通过
+ */
+function rejectUnauthorizedRequest(ctx, req, reqUrl, res, reqId, safeUrl, clientIp, authToken) {
+  const urlToken = reqUrl.searchParams.get('token');
+  const headerAuth = req.headers['authorization'] || '';
+  const bearerToken = headerAuth.startsWith('Bearer ') ? headerAuth.slice(7) : '';
+  const providedToken = urlToken || bearerToken;
+  if (safeTokenEqual(providedToken, authToken)) return null;
+
+  const reason = providedToken ? '凭据不匹配' : '未提供凭据';
+  ctx.serverLogger.warn(`🛑 拒绝未授权访问 ${reqId}：${req.method} ${safeUrl}（来自 ${clientIp} · ${reason}）`);
+  res.writeHead(401, { 'Content-Type': 'text/plain' });
+  res.end('Unauthorized: Invalid or missing token. Provide ?token=xxx or Authorization: Bearer xxx');
+  return reason;
+}
+
+/**
+ * 解析本次请求的构建输入（userConfig）来源，优先级：远程配置 > 参数化订阅 > 本地配置。
+ *
+ * @returns {Promise<{handled: boolean, userConfig?: object}>}
+ *   handled=true 表示已直接写出 400 / 403 响应，调用方应立即返回。
+ */
+async function resolveRequestUserConfig(ctx, res, configUrl, subUrls, { enableUrlParams, paramsAllowed }) {
+  const localConfig = ctx.configState.localConfig;
+  const securityLimits = localConfig.security || {};
+
+  const urlLimitErr = validateRequestLimits({ subscriptionUrls: subUrls, limits: securityLimits });
+  if (urlLimitErr) {
+    res.writeHead(400, { 'Content-Type': 'text/plain' });
+    res.end(`Bad Request: ${urlLimitErr.message}`);
+    return { handled: true };
+  }
+
+  if (configUrl) {
+    if (!paramsAllowed) {
+      respondParamsForbidden(res, enableUrlParams);
+      return { handled: true };
+    }
+    if (!(await isAllowedUrlAsync(configUrl))) {
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Bad Request: Invalid or disallowed config URL');
+      return { handled: true };
+    }
+    const maxRemoteBytes = Number(securityLimits.maxRemoteConfigBytes) > 0
+      ? Number(securityLimits.maxRemoteConfigBytes)
+      : DEFAULT_REQUEST_LIMITS.maxRemoteConfigBytes;
+    const { text: content } = await safeFetchText(configUrl, { maxBytes: maxRemoteBytes });
+    const sizeLimitErr = validateRequestLimits({ remoteConfigSize: Buffer.byteLength(content, 'utf-8'), limits: securityLimits });
+    if (sizeLimitErr) {
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(`Bad Request: ${sizeLimitErr.message}`);
+      return { handled: true };
+    }
+    let userConfig = yaml.parse(content) || {};
+
+    // 远程配置属于不可信输入：剥夺其触碰服务器本机资源的能力（任意文件读取/本地代理/代码挂载）
+    const hardened = hardenRemoteConfig(userConfig);
+    if (!hardened.ok) {
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(`Bad Request: ${hardened.reason}`);
+      return { handled: true };
+    }
+    userConfig = hardened.config;
+    if (hardened.strippedKeys.length > 0) {
+      const preview = hardened.strippedKeys.slice(0, 8).join(', ');
+      const seenTimes = remoteConfigAuditGate(`remote|${configUrl}|${[...hardened.strippedKeys].sort().join(',')}`);
+      if (seenTimes > 1) {
+        ctx.serverLogger.debug(`🛡️ 远程配置不可信：重复检测（第 ${seenTimes} 次 · 相同 ${hardened.strippedKeys.length} 个字段已忽略：${preview}）`);
+      } else {
+        ctx.serverLogger.warn(`🛡️ 远程配置不可信：首次发现并已忽略 ${hardened.strippedKeys.length} 个字段（${preview}）`);
+      }
+    }
+    return { handled: false, userConfig };
+  }
+
+  if (subUrls.length > 0) {
+    if (!paramsAllowed) {
+      respondParamsForbidden(res, enableUrlParams);
+      return { handled: true };
+    }
+    // 外部可控入口必须做 DNS 解析后的 SSRF 预检：同步字面量判断会放行
+    // 「域名合法但解析到内网 / 云元数据」的绕过。逐个 await，禁止用 async 谓词直接 filter。
+    const checks = await Promise.all(subUrls.map(u => isAllowedUrlAsync(u)));
+    const blocked = subUrls.filter((_, i) => !checks[i]);
+    if (blocked.length > 0) {
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(`Bad Request: Invalid or disallowed subscription URL(s): ${blocked.map(redactUrl).join(', ')}`);
+      return { handled: true };
+    }
+    // localConfig 可能在 SSRF 预检的 await 期间被并发热重载更新：展开时必须现读现取
+    return { handled: false, userConfig: { ...ctx.configState.localConfig, subscriptions: subUrls.map(u => ({ url: u })) } };
+  }
+
+  if (Object.keys(localConfig).length > 0) {
+    return { handled: false, userConfig: localConfig };
+  }
+
+  res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('Bad Request: Please provide ?url=... or ?config=... or place a config.yaml in the working directory.');
+  return { handled: true };
+}
+
+/**
+ * 客户端变体解析（?os= 显式 > UA 匹配 > 默认）：
+ * 命中移动端变体即以 osType=none patch 构建输入：剥除全部进程规则
+ * （PROCESS-NAME 仅在运行 mihomo 的桌面端有意义）。osType 是缓存键的
+ * 一部分，变体缓存天然隔离；未命中时不 patch，与既有行为完全一致。
+ *
+ * @returns {{handled: boolean, osTypePatch?: string|null}}
+ *   handled=true 表示已直接写出 400 / 403 响应，调用方应立即返回。
+ */
+function resolveOsVariantPatch(ctx, res, reqUrl, { enableUrlParams, paramsAllowed, userAgent, clientIpForLog }) {
+  const osParamRaw = reqUrl.searchParams.get('os');
+  if (osParamRaw !== null && !paramsAllowed) {
+    respondParamsForbidden(res, enableUrlParams);
+    return { handled: true };
+  }
+  let osTypePatch = null;
+  if (osParamRaw !== null) {
+    const osParam = osParamRaw.trim().toLowerCase();
+    if (!UA_OS_PARAM_VALUES.includes(osParam)) {
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(`Bad Request: Invalid os param "${redactUrl(osParamRaw)}" (allowed: ${UA_OS_PARAM_VALUES.join(', ')})`);
+      return { handled: true };
+    }
+    return { handled: false, osTypePatch: UA_OS_PARAM_TO_OSTYPE[osParam] };
+  }
+
+  const { patterns, warnings } = resolveUaVariantPatterns(ctx.configState.localConfig.uaVariantPatterns);
+  for (const message of [...new Set(warnings)]) {
+    const seenTimes = uaPatternAuditGate(message);
+    if (seenTimes === 1) {
+      ctx.serverLogger.warn(`⚠️ ${message}`);
+    } else {
+      ctx.serverLogger.debug(`⚠️ ${message}（重复告警第 ${seenTimes} 次）`);
+    }
+  }
+  const variant = matchUaVariant(userAgent, patterns);
+  if (variant) {
+    osTypePatch = UA_VARIANT_OS[variant];
+    ctx.serverLogger.info(`📱 UA 命中 ${variant} 变体，按 osType=${osTypePatch} 下发（剥除进程规则）<- ${clientIpForLog}`);
+  }
+  return { handled: false, osTypePatch };
+}
+
+/**
+ * 订阅服务域名/IP 直连自适应推导：Host 为客户端可控输入，必须过白名单/可信边界。
+ * 命中白名单拒绝或非回环监听未鉴权时，按审计去重规范输出拦截日志。
+ *
+ * @returns {string[]} 参与交付期直连规则推导的请求 Host 列表
+ */
+function resolveRequestHostPolicy(ctx, req, authToken) {
+  const reqHost = getRequestHost(req);
+  const allowedHosts = normalizeSubDomains(ctx.configState.localConfig.allowedHosts);
+  const hostResolution = resolveRequestHosts({
+    rawHost: reqHost,
+    allowedHosts,
+    boundLoopback: ctx.boundLoopback,
+    // 已通过 authToken 鉴权的请求方是持票人：允许自动嗅探 Host，保持直连规则自适应
+    authenticated: !!authToken
+  });
+  if (hostResolution.reason === 'not-allowed') {
+    const preview = hostResolution.rejected.slice(0, 4).join(', ');
+    const seenTimes = hostPolicyAuditGate(`host|not-allowed|${hostResolution.rejected.join(',')}`);
+    if (seenTimes > 1) {
+      ctx.serverLogger.debug(`🛡️ 请求 Host 未命中 allowedHosts：重复拦截（第 ${seenTimes} 次 · ${preview}）`);
+    } else {
+      ctx.serverLogger.warn(`🛡️ 请求 Host 未命中 allowedHosts，已忽略且未注入直连规则（${preview}）`);
+    }
+  } else if (hostResolution.reason === 'untrusted-host') {
+    const seenTimes = hostPolicyAuditGate('host|untrusted-host');
+    if (seenTimes > 1) {
+      ctx.serverLogger.debug(`🛡️ 请求 Host 被忽略：重复检测（第 ${seenTimes} 次 · 非回环监听未配置 allowedHosts）`);
+    } else {
+      ctx.serverLogger.warn('🛡️ 未鉴权请求的 Host 已忽略（非回环监听未配置 allowedHosts · 防缓存投毒）');
+    }
+  }
+  return hostResolution.hosts;
+}
+
+/**
+ * 刷新冷却判定：?refresh=1 / ?force=1 触发强制回源，受 refreshCooldown 冷却窗口约束；
+ * 冷却期内直接复用缓存，冷却通过则记录本次刷新时间（键数量超限整体清空防膨胀）。
+ *
+ * @returns {boolean} 是否绕过缓存强制回源
+ */
+function resolveForceRefresh(ctx, reqUrl, configUrl, subUrls, clientIpForLog) {
+  const isRefreshParam = reqUrl.searchParams.get('refresh') === '1' || reqUrl.searchParams.get('force') === '1';
+  const refreshCooldownSec = typeof ctx.configState.localConfig.refreshCooldown === 'number'
+    ? Math.max(0, ctx.configState.localConfig.refreshCooldown)
+    : 15;
+
+  let forceRefresh = false;
+  if (isRefreshParam) {
+    const refreshKey = configUrl || (subUrls.length > 0 ? subUrls.join(',') : 'local');
+    const now = Date.now();
+    const lastTime = ctx.lastRefreshTimes.get(refreshKey) || 0;
+    const elapsedSec = (now - lastTime) / 1000;
+
+    if (refreshCooldownSec > 0 && elapsedSec < refreshCooldownSec) {
+      const remainingSec = Math.ceil(refreshCooldownSec - elapsedSec);
+      ctx.serverLogger.info(`⏳ 刷新冷却中（剩余 ${formatDuration(remainingSec * 1000)}），直接返回最新缓存 <- ${clientIpForLog}`);
+    } else {
+      ctx.lastRefreshTimes.set(refreshKey, now);
+      if (ctx.lastRefreshTimes.size > 200) {
+        ctx.lastRefreshTimes.clear();
+        ctx.lastRefreshTimes.set(refreshKey, now);
+      }
+      forceRefresh = true;
+      ctx.serverLogger.info(`🔄 收到强制刷新请求，绕过缓存直接回源 <- ${clientIpForLog}`);
+    }
+  }
+  return forceRefresh;
+}
+
+/**
+ * 交付形态 fail-closed：非法 mode 直接 400，不进入构建、不产生缓存键。
+ * 非 INVALID_OUTPUT_MODE 的异常原样上抛，交由外层统一按构建异常处理。
+ *
+ * @returns {{handled: boolean, outputMode?: string}} handled=true 表示已写出 400 响应
+ */
+function resolveOutputMode(res, rawMode) {
+  try {
+    return { handled: false, outputMode: normalizeOutputMode(rawMode) };
+  } catch (err) {
+    if (err && err.code === 'INVALID_OUTPUT_MODE') {
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(`Bad Request: ${err.message}`);
+      return { handled: true };
+    }
+    throw err;
+  }
+}
+
+/**
+ * 执行本轮 Profile 构建，并捕获引擎实际采用的缓存状态与产物健康元数据。
+ * localOnly（本地配置构建）时把构建结果同步进服务级健康快照，
+ * 供 /healthz 与后续请求的降级提示复用。
+ *
+ * @returns {Promise<{result: object, actualCacheStatus: string, servedMeta: object}>}
+ */
+async function runProfileBuild(ctx, { userConfig, outputMode, forceRefresh, debugMode, localOnly }) {
+  const buildLogger = ctx.serverLogger.child('Server');
+
+  // 捕获引擎本次实际采用的缓存状态与产物健康元数据
+  let actualCacheStatus = 'bypass';
+  let servedMeta = { degraded: false, failedTags: [], staleTags: [] };
+  const result = await buildProfile(userConfig, {
+    production: true,
+    debug: debugMode,
+    mode: outputMode,
+    forceRefresh,
+    logger: buildLogger,
+    onCacheStatus: (status, payload) => {
+      actualCacheStatus = status;
+      if (payload && typeof payload.degraded === 'boolean') {
+        servedMeta = {
+          degraded: payload.degraded,
+          failedTags: Array.isArray(payload.failedTags) ? payload.failedTags : [],
+          staleTags: Array.isArray(payload.staleTags) ? payload.staleTags : []
+        };
+      }
+    },
+    onBuildOutcome: (outcome) => {
+      if (localOnly) {
+        recordBuildHealth(ctx.buildHealth, outcome);
+      }
+      if (outcome) {
+        servedMeta = {
+          degraded: outcome.degraded === true,
+          failedTags: Array.isArray(outcome.failedTags) ? outcome.failedTags : [],
+          staleTags: Array.isArray(outcome.staleTags) ? outcome.staleTags : []
+        };
+      }
+    }
+  });
+  return { result, actualCacheStatus, servedMeta };
+}
+
+/**
+ * 交付期组装：在缓存产物（Host 无关）的克隆副本上叠加请求 Host 的直连规则 /
+ * fake-ip-filter、简繁转换与「当前服务旧缓存」提示，并生成响应头。
+ *
+ * @returns {{yamlStr: string, headers: object}}
+ */
+function composeDeliveryResponse(ctx, { result, userConfig, outputMode, actualCacheStatus, servedMeta, localOnly, requestHosts }) {
+  const buildHealth = ctx.buildHealth;
+  const { userInfo } = result;
+  let yamlStr = result.yamlStr;
+
+  const effectiveFailedTags = Array.from(new Set([
+    ...servedMeta.failedTags,
+    ...(localOnly && !servedMeta.degraded ? buildHealth.failedTags : [])
+  ]));
+  const effectiveStaleTags = Array.from(new Set([
+    ...servedMeta.staleTags,
+    ...(localOnly && !servedMeta.degraded ? buildHealth.staleTags : [])
+  ]));
+
+  // 交付期叠加：请求 Host 的直连规则 / fake-ip-filter，以及「当前服务旧缓存」提示。
+  // 缓存产物保持 Host 无关，叠加只发生在克隆副本上。
+  if (outputMode === 'config') {
+    const noticeTags = (localOnly && buildHealth.degraded && !servedMeta.degraded)
+      ? [...buildHealth.failedTags, ...buildHealth.staleTags]
+      : [];
+    yamlStr = renderDelivery(result, {
+      hosts: requestHosts,
+      noticeTags,
+      enableDashboard: userConfig.enableDashboard !== false,
+      convertText: (userConfig.enableChineseConvert && chineseConvert.isAvailable())
+        ? (userConfig.chineseConvertMode === 's2t' ? chineseConvert.toTraditional : chineseConvert.toSimplified)
+        : null
+    });
+  }
+
+  const isReport = outputMode === 'report';
+  const headers = {
+    'Content-Type': isReport ? 'application/json; charset=utf-8' : 'text/yaml; charset=utf-8',
+    'Profile-Update-Interval': '24',
+    'Profile-Web-Page-Url': 'https://github.com/XiaoM-OVO/Mihomo-Toolkit',
+    'Server': `Mihomo-Toolkit/v${pkg.version}`,
+    'X-Cache': mapCacheStatusToHeader(actualCacheStatus)
+  };
+
+  if (servedMeta.degraded || (localOnly && buildHealth.degraded)) {
+    headers['X-Degraded'] = '1';
+  }
+  if (effectiveFailedTags.length > 0) {
+    headers['X-Failed-Subs'] = encodeDeliveryTags(effectiveFailedTags);
+  }
+  if (effectiveStaleTags.length > 0) {
+    headers['X-Stale-Subs'] = encodeDeliveryTags(effectiveStaleTags);
+  }
+
+  if (userInfo && (userInfo.total > 0 || userInfo.expire > 0)) {
+    headers['Subscription-Userinfo'] = `upload=${userInfo.upload}; download=${userInfo.download}; total=${userInfo.total}; expire=${userInfo.expire}`;
+  }
+
+  return { yamlStr, headers };
+}
+
+// ─── HTTP 端点 ─────────────────────────────────────────────────────────────
+
+/**
+ * 探活端点（/healthz 与 /ping）：输出服务运行状态、并发占用、
+ * Profile SWR 缓存命中率与订阅健康聚合视图。
+ */
+function handleHealthCheck(ctx, res) {
+  const localConfig = ctx.configState.localConfig;
+  const buildHealth = ctx.buildHealth;
+  const enabledSubs = Array.isArray(localConfig.subscriptions)
+    ? localConfig.subscriptions.filter(s => s && s.enabled !== false).length
+    : 0;
+  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify({
+    status: ctx.runtime.isShuttingDown ? 'shutting_down' : 'ok',
+    service: 'Mihomo-Toolkit',
+    version: pkg.version,
+    uptime: Math.floor(process.uptime()),
+    activeBuilds: ctx.runtime.activeBuilds,
+    maxConcurrentBuilds: Number(localConfig.maxConcurrentBuilds) > 0
+      ? Number(localConfig.maxConcurrentBuilds)
+      : ctx.maxConcurrentBuilds,
+    // Profile SWR 缓存命中率（进程生命周期累计）
+    cache: getProfileCacheStats(),
+    // 订阅健康度（聚合视图，不暴露逐条 URL 明文与上游错误细节）
+    subscriptions: {
+      enabled: enabledSubs,
+      lastBuildAt: buildHealth.lastBuildAt ? new Date(buildHealth.lastBuildAt).toISOString() : null,
+      lastBuildOk: buildHealth.lastBuildOk,
+      degraded: buildHealth.degraded,
+      usableSubCount: buildHealth.usableSubCount,
+      failedSubCount: buildHealth.failedSubCount,
+      staleSubCount: buildHealth.staleSubCount,
+      hasFailedSub: buildHealth.hasFailedSub,
+      hasTerminalFailure: buildHealth.hasTerminalFailure
+    }
+  }));
+}
+
+/**
+ * 订阅转换端点（/sub 与 /）主处理流程。
+ * 阶段划分：访问日志配对注册 → 关停/并发过载熔断 → 鉴权 → 构建输入解析 →
+ * 客户端变体 → Host 白名单 → 刷新冷却 → Profile 构建与交付组装。
+ */
+async function handleSubscriptionRequest(ctx, req, res, reqUrl) {
+  const reqStartedAt = Date.now();
+  // 请求访问日志序号：用于把「收到 / 完成」成对关联，避免并发请求日志交错后无法匹配
+  const reqNo = ++ctx.runtime.requestSeq;
+  const reqId = `#${String(reqNo % 10000).padStart(4, '0')}`;
+  // writeHead 之后 res.getHeader 不可用，缓存状态需在响应前显式记录供结束行输出
+  let responseCacheStatus = '';
+  // 访问日志成对输出：请求行（鉴权通过后） + 结束行（状态码 · 耗时 · 缓存命中）
+  res.on('finish', () => {
+    const elapsedMs = Date.now() - reqStartedAt;
+    const detail = `${res.statusCode} · ${elapsedMs}ms${responseCacheStatus ? ` · X-Cache=${responseCacheStatus}` : ''}`;
+    if (res.statusCode >= 400) {
+      // 失败原因已由对应分支单独记录，结束行仅作配对，避免重复刷屏
+      ctx.serverLogger.debug(`📤 请求结束 ${reqId}：${detail}`);
+    } else {
+      ctx.serverLogger.info(`📤 请求完成 ${reqId}：${detail}`);
+    }
+  });
+
+  if (ctx.runtime.isShuttingDown) {
+    res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Connection': 'close' });
+    res.end('Service Unavailable: server is shutting down.');
+    return;
+  }
+
+  if (rejectIfOverloaded(ctx, req, res, reqId)) return;
+  ctx.runtime.activeBuilds++;
+  try {
+    ctx.configState.localConfig = await getOrReloadConfig(ctx);
+
+    const clientIp = resolveClientIp(req, normalizeProxyRules(ctx.configState.localConfig.trustedProxies));
+    // 例行 INFO 日志只落盘脱敏地址；安全事件（WARN/ERROR）与 debug 仍用完整地址
+    const clientIpForLog = maskIpForLog(clientIp);
+    const userAgent = (req.headers && req.headers['user-agent']) || 'unknown';
+    const safeUrl = describeRequestUrl(reqUrl);
+
+    const authToken = process.env.AUTH_TOKEN || ctx.configState.localConfig.authToken;
+    if (authToken && rejectUnauthorizedRequest(ctx, req, reqUrl, res, reqId, safeUrl, clientIp, authToken)) return;
+
+    // 鉴权通过后才输出请求行：未授权请求只保留一条拒绝日志，避免被扫描器刷屏
+    ctx.serverLogger.info(`🌐 收到订阅请求 ${reqId}：${req.method} ${safeUrl}（来自 ${clientIpForLog}）`);
+    if (ctx.configState.localConfig.logLevel === 'debug' || reqUrl.searchParams.has('debug')) {
+      ctx.serverLogger.debug(`🔍 客户端信息 ${reqId}：${clientIp} · User-Agent: ${userAgent}`);
+    }
+
+    // 参数化请求属于「外部可控输入」入口：非回环监听且未配置 authToken 时一律 fail-closed
+    const enableUrlParams = ctx.configState.localConfig.enableUrlParams !== false;
+    const paramsAllowed = enableUrlParams && (ctx.boundLoopback || !!authToken);
+
+    const configUrl = reqUrl.searchParams.get('config');
+    const subUrls = reqUrl.searchParams.getAll('url');
+    const configResolution = await resolveRequestUserConfig(ctx, res, configUrl, subUrls, { enableUrlParams, paramsAllowed });
+    if (configResolution.handled) return;
+    let userConfig = configResolution.userConfig;
+
+    const osResolution = resolveOsVariantPatch(ctx, res, reqUrl, { enableUrlParams, paramsAllowed, userAgent, clientIpForLog });
+    if (osResolution.handled) return;
+    if (osResolution.osTypePatch !== null && osResolution.osTypePatch !== userConfig.osType) {
+      userConfig = { ...userConfig, osType: osResolution.osTypePatch };
+    }
+
+    // 请求 Host 不进入构建输入，也不进入 L2 缓存键：
+    // 缓存产物保持 Host 无关（cron / 预热 / 各客户端共享同一内容键），
+    // Host 派生的直连规则与 fake-ip-filter 在交付期由 delivery-overlay 叠加。
+    const requestHosts = resolveRequestHostPolicy(ctx, req, authToken);
+
+    const debugMode = reqUrl.searchParams.get('debug') === '1';
+    const forceRefresh = resolveForceRefresh(ctx, reqUrl, configUrl, subUrls, clientIpForLog);
+
+    const modeResolution = resolveOutputMode(res, reqUrl.searchParams.get('mode') || userConfig.outputMode);
+    if (modeResolution.handled) return;
+    const outputMode = modeResolution.outputMode;
+
+    const localOnly = !configUrl && subUrls.length === 0;
+    const { result, actualCacheStatus, servedMeta } = await runProfileBuild(ctx, {
+      userConfig,
+      outputMode,
+      forceRefresh,
+      debugMode,
+      localOnly
+    });
+
+    const delivery = composeDeliveryResponse(ctx, {
+      result,
+      userConfig,
+      outputMode,
+      actualCacheStatus,
+      servedMeta,
+      localOnly,
+      requestHosts
+    });
+    responseCacheStatus = delivery.headers['X-Cache'];
+    res.writeHead(200, delivery.headers);
+    res.end(outputMode === 'report' && result.report ? JSON.stringify(result.report, null, 2) : delivery.yamlStr);
+  } catch (err) {
+    // 仅记录日志，不回显内部错误细节（避免泄漏本地路径、上游状态等实现信息）
+    if (err && err.isBackoff) {
+      // 退避期主动跳过请求，不是真实回源失败；响应语义保持不变
+      ctx.serverLogger.warn(`⏳ 配置构建因订阅退避而跳过回源 ${reqId}：${err.message}`);
+    } else {
+      ctx.serverLogger.error(`❌ 配置构建异常 ${reqId}：${err.message}`);
+    }
+    res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Server Internal Error: profile build failed. See server logs for details.');
+  } finally {
+    ctx.runtime.activeBuilds--;
+  }
+}
+
+/**
+ * 创建 HTTP 请求分发器：
+ *   /healthz · /ping → 探活；/sub · / → 订阅转换；其余 → 用法说明。
+ */
+function createRequestHandler(ctx) {
+  return async (req, res) => {
+    const reqUrl = new URL(req.url, `http://localhost:${ctx.port}`);
 
     if (reqUrl.pathname === '/healthz' || reqUrl.pathname === '/ping') {
-      const enabledSubs = Array.isArray(localConfig.subscriptions)
-        ? localConfig.subscriptions.filter(s => s && s.enabled !== false).length
-        : 0;
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({
-        status: isShuttingDown ? 'shutting_down' : 'ok',
-        service: 'Mihomo-Toolkit',
-        version: pkg.version,
-        uptime: Math.floor(process.uptime()),
-        activeBuilds,
-        maxConcurrentBuilds: Number(localConfig.maxConcurrentBuilds) > 0
-          ? Number(localConfig.maxConcurrentBuilds)
-          : MAX_CONCURRENT_BUILDS,
-        // Profile SWR 缓存命中率（进程生命周期累计）
-        cache: getProfileCacheStats(),
-        // 订阅健康度（聚合视图，不暴露逐条 URL 明文与上游错误细节）
-        subscriptions: {
-          enabled: enabledSubs,
-          lastBuildAt: buildHealth.lastBuildAt ? new Date(buildHealth.lastBuildAt).toISOString() : null,
-          lastBuildOk: buildHealth.lastBuildOk,
-          degraded: buildHealth.degraded,
-          usableSubCount: buildHealth.usableSubCount,
-          failedSubCount: buildHealth.failedSubCount,
-          staleSubCount: buildHealth.staleSubCount,
-          hasFailedSub: buildHealth.hasFailedSub,
-          hasTerminalFailure: buildHealth.hasTerminalFailure
-        }
-      }));
+      handleHealthCheck(ctx, res);
       return;
     }
 
     if (reqUrl.pathname === '/sub' || reqUrl.pathname === '/') {
-      const reqStartedAt = Date.now();
-      const reqNo = ++requestSeq;
-      const reqId = `#${String(reqNo % 10000).padStart(4, '0')}`;
-      // writeHead 之后 res.getHeader 不可用，缓存状态需在响应前显式记录供结束行输出
-      let responseCacheStatus = '';
-      // 访问日志成对输出：请求行（鉴权通过后） + 结束行（状态码 · 耗时 · 缓存命中）
-      res.on('finish', () => {
-        const elapsedMs = Date.now() - reqStartedAt;
-        const detail = `${res.statusCode} · ${elapsedMs}ms${responseCacheStatus ? ` · X-Cache=${responseCacheStatus}` : ''}`;
-        if (res.statusCode >= 400) {
-          // 失败原因已由对应分支单独记录，结束行仅作配对，避免重复刷屏
-          serverLogger.debug(`📤 请求结束 ${reqId}：${detail}`);
-        } else {
-          serverLogger.info(`📤 请求完成 ${reqId}：${detail}`);
-        }
-      });
-      if (isShuttingDown) {
-        res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Connection': 'close' });
-        res.end('Service Unavailable: server is shutting down.');
-        return;
-      }
-
-      const effectiveMaxConcurrent = Number(localConfig.maxConcurrentBuilds) > 0
-        ? Number(localConfig.maxConcurrentBuilds)
-        : MAX_CONCURRENT_BUILDS;
-
-      // 并发上限：单次构建会触发多个外部拉取与全量拓扑计算，不设限可被轻易打满
-      if (activeBuilds >= effectiveMaxConcurrent) {
-        const seenTimes = overloadAuditGate('sub-overload');
-        const detail = `并发构建已达上限（${activeBuilds}/${effectiveMaxConcurrent}）（来自 ${resolveClientIp(req, normalizeProxyRules(localConfig.trustedProxies))}）`;
-        if (seenTimes > 1) {
-          serverLogger.debug(`⏳ 并发过载：重复拒绝 ${reqId}（第 ${seenTimes} 次 · ${detail}）`);
-        } else {
-          serverLogger.warn(`⏳ 并发过载：拒绝请求 ${reqId}（${detail}）`);
-        }
-        res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '5' });
-        res.end('Service Unavailable: too many concurrent builds, please retry later.');
-        return;
-      }
-      activeBuilds++;
-      try {
-        localConfig = await getOrReloadConfig();
-
-        const clientIp = resolveClientIp(req, normalizeProxyRules(localConfig.trustedProxies));
-        // 例行 INFO 日志只落盘脱敏地址；安全事件（WARN/ERROR）与 debug 仍用完整地址
-        const clientIpForLog = maskIpForLog(clientIp);
-        const userAgent = (req.headers && req.headers['user-agent']) || 'unknown';
-
-        let safeUrl = reqUrl.pathname;
-        const safeParams = [];
-        const subCount = reqUrl.searchParams.getAll('url').length;
-        if (subCount > 0) safeParams.push(`url=[${subCount} subscriptions]`);
-        if (reqUrl.searchParams.get('config')) safeParams.push(`config=${redactUrl(reqUrl.searchParams.get('config'))}`);
-        if (reqUrl.searchParams.has('token')) safeParams.push('token=***');
-        if (reqUrl.searchParams.has('debug')) safeParams.push(`debug=${reqUrl.searchParams.get('debug')}`);
-        if (reqUrl.searchParams.has('os')) safeParams.push(`os=${reqUrl.searchParams.get('os')}`);
-        if (reqUrl.searchParams.has('refresh')) safeParams.push(`refresh=${reqUrl.searchParams.get('refresh')}`);
-        else if (reqUrl.searchParams.has('force')) safeParams.push(`force=${reqUrl.searchParams.get('force')}`);
-        if (safeParams.length > 0) safeUrl += `?${safeParams.join('&')}`;
-
-        const authToken = process.env.AUTH_TOKEN || localConfig.authToken;
-        if (authToken) {
-          const urlToken = reqUrl.searchParams.get('token');
-          const headerAuth = req.headers['authorization'] || '';
-          const bearerToken = headerAuth.startsWith('Bearer ') ? headerAuth.slice(7) : '';
-          const providedToken = urlToken || bearerToken;
-          if (!safeTokenEqual(providedToken, authToken)) {
-            const reason = providedToken ? '凭据不匹配' : '未提供凭据';
-            serverLogger.warn(`🛑 拒绝未授权访问 ${reqId}：${req.method} ${safeUrl}（来自 ${clientIp} · ${reason}）`);
-            res.writeHead(401, { 'Content-Type': 'text/plain' });
-            res.end('Unauthorized: Invalid or missing token. Provide ?token=xxx or Authorization: Bearer xxx');
-            return;
-          }
-        }
-
-        // 鉴权通过后才输出请求行：未授权请求只保留一条拒绝日志，避免被扫描器刷屏
-        serverLogger.info(`🌐 收到订阅请求 ${reqId}：${req.method} ${safeUrl}（来自 ${clientIpForLog}）`);
-        if (localConfig.logLevel === 'debug' || reqUrl.searchParams.has('debug')) {
-          serverLogger.debug(`🔍 客户端信息 ${reqId}：${clientIp} · User-Agent: ${userAgent}`);
-        }
-
-        // 参数化请求属于「外部可控输入」入口：非回环监听且未配置 authToken 时一律 fail-closed
-        const enableUrlParams = localConfig.enableUrlParams !== false;
-        const paramsAllowed = enableUrlParams && (BOUND_LOOPBACK || !!authToken);
-
-        let userConfig = { subscriptions: [] };
-        const configUrl = reqUrl.searchParams.get('config');
-        const subUrls = reqUrl.searchParams.getAll('url');
-
-        const securityLimits = localConfig.security || {};
-
-        const urlLimitErr = validateRequestLimits({ subscriptionUrls: subUrls, limits: securityLimits });
-        if (urlLimitErr) {
-          res.writeHead(400, { 'Content-Type': 'text/plain' });
-          res.end(`Bad Request: ${urlLimitErr.message}`);
-          return;
-        }
-
-        /** 参数化入口的统一拒绝响应（区分「管理员关闭」与「未加固的公网监听」） */
-        const rejectParams = () => {
-          res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
-          res.end(enableUrlParams
-            ? 'Forbidden: 该服务监听在非回环地址且未配置 authToken，已拒绝 ?url= / ?config= 参数请求。\n' +
-              '请在 config.yaml 中设置 authToken（或改用 127.0.0.1 监听）后重试。'
-            : 'Forbidden: URL params are disabled by enableUrlParams=false');
-        };
-
-        if (configUrl) {
-          if (!paramsAllowed) {
-            rejectParams();
-            return;
-          }
-          if (!(await isAllowedUrlAsync(configUrl))) {
-            res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
-            res.end('Bad Request: Invalid or disallowed config URL');
-            return;
-          }
-          const maxRemoteBytes = Number(securityLimits.maxRemoteConfigBytes) > 0
-            ? Number(securityLimits.maxRemoteConfigBytes)
-            : DEFAULT_REQUEST_LIMITS.maxRemoteConfigBytes;
-          const { text: content } = await safeFetchText(configUrl, { maxBytes: maxRemoteBytes });
-          const sizeLimitErr = validateRequestLimits({ remoteConfigSize: Buffer.byteLength(content, 'utf-8'), limits: securityLimits });
-          if (sizeLimitErr) {
-            res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
-            res.end(`Bad Request: ${sizeLimitErr.message}`);
-            return;
-          }
-          userConfig = yaml.parse(content) || {};
-
-          // 远程配置属于不可信输入：剥夺其触碰服务器本机资源的能力（任意文件读取/本地代理/代码挂载）
-          const hardened = hardenRemoteConfig(userConfig);
-          if (!hardened.ok) {
-            res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
-            res.end(`Bad Request: ${hardened.reason}`);
-            return;
-          }
-          userConfig = hardened.config;
-          if (hardened.strippedKeys.length > 0) {
-            const preview = hardened.strippedKeys.slice(0, 8).join(', ');
-            const seenTimes = remoteConfigAuditGate(`remote|${configUrl}|${[...hardened.strippedKeys].sort().join(',')}`);
-            if (seenTimes > 1) {
-              serverLogger.debug(`🛡️ 远程配置不可信：重复检测（第 ${seenTimes} 次 · 相同 ${hardened.strippedKeys.length} 个字段已忽略：${preview}）`);
-            } else {
-              serverLogger.warn(`🛡️ 远程配置不可信：首次发现并已忽略 ${hardened.strippedKeys.length} 个字段（${preview}）`);
-            }
-          }
-        } else if (subUrls.length > 0) {
-          if (!paramsAllowed) {
-            rejectParams();
-            return;
-          }
-          // 外部可控入口必须做 DNS 解析后的 SSRF 预检：同步字面量判断会放行
-          // 「域名合法但解析到内网 / 云元数据」的绕过。逐个 await，禁止用 async 谓词直接 filter。
-          const checks = await Promise.all(subUrls.map(u => isAllowedUrlAsync(u)));
-          const blocked = subUrls.filter((_, i) => !checks[i]);
-          if (blocked.length > 0) {
-            res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
-            res.end(`Bad Request: Invalid or disallowed subscription URL(s): ${blocked.map(redactUrl).join(', ')}`);
-            return;
-          }
-          userConfig = { ...localConfig, subscriptions: subUrls.map(u => ({ url: u })) };
-        } else if (Object.keys(localConfig).length > 0) {
-          userConfig = localConfig;
-        } else {
-          res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
-          res.end('Bad Request: Please provide ?url=... or ?config=... or place a config.yaml in the working directory.');
-          return;
-        }
-
-        // ── 客户端变体解析（?os= 显式 > UA 匹配 > 默认）────────────────────
-        // 命中移动端变体即以 osType=none patch 构建输入：剥除全部进程规则
-        // （PROCESS-NAME 仅在运行 mihomo 的桌面端有意义）。osType 是缓存键的
-        // 一部分，变体缓存天然隔离；未命中时不 patch，与既有行为完全一致。
-        const osParamRaw = reqUrl.searchParams.get('os');
-        if (osParamRaw !== null && !paramsAllowed) {
-          rejectParams();
-          return;
-        }
-        let osTypePatch = null;
-        if (osParamRaw !== null) {
-          const osParam = osParamRaw.trim().toLowerCase();
-          if (!UA_OS_PARAM_VALUES.includes(osParam)) {
-            res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
-            res.end(`Bad Request: Invalid os param "${redactUrl(osParamRaw)}" (allowed: ${UA_OS_PARAM_VALUES.join(', ')})`);
-            return;
-          }
-          osTypePatch = UA_OS_PARAM_TO_OSTYPE[osParam];
-        } else {
-          const { patterns, warnings } = resolveUaVariantPatterns(localConfig.uaVariantPatterns);
-          for (const message of [...new Set(warnings)]) {
-            const seenTimes = uaPatternAuditGate(message);
-            if (seenTimes === 1) {
-              serverLogger.warn(`⚠️ ${message}`);
-            } else {
-              serverLogger.debug(`⚠️ ${message}（重复告警第 ${seenTimes} 次）`);
-            }
-          }
-          const variant = matchUaVariant(userAgent, patterns);
-          if (variant) {
-            osTypePatch = UA_VARIANT_OS[variant];
-            serverLogger.info(`📱 UA 命中 ${variant} 变体，按 osType=${osTypePatch} 下发（剥除进程规则）<- ${clientIpForLog}`);
-          }
-        }
-        if (osTypePatch !== null && osTypePatch !== userConfig.osType) {
-          userConfig = { ...userConfig, osType: osTypePatch };
-        }
-
-        // 订阅服务域名/IP 直连自适应推导：Host 为客户端可控输入，必须过白名单/可信边界
-        const reqHost = getRequestHost(req);
-        const allowedHosts = normalizeSubDomains(localConfig.allowedHosts);
-        const hostResolution = resolveRequestHosts({
-          rawHost: reqHost,
-          allowedHosts,
-          boundLoopback: BOUND_LOOPBACK,
-          // 已通过 authToken 鉴权的请求方是持票人：允许自动嗅探 Host，保持直连规则自适应
-          authenticated: !!authToken
-        });
-        if (hostResolution.reason === 'not-allowed') {
-          const preview = hostResolution.rejected.slice(0, 4).join(', ');
-          const seenTimes = hostPolicyAuditGate(`host|not-allowed|${hostResolution.rejected.join(',')}`);
-          if (seenTimes > 1) {
-            serverLogger.debug(`🛡️ 请求 Host 未命中 allowedHosts：重复拦截（第 ${seenTimes} 次 · ${preview}）`);
-          } else {
-            serverLogger.warn(`🛡️ 请求 Host 未命中 allowedHosts，已忽略且未注入直连规则（${preview}）`);
-          }
-        } else if (hostResolution.reason === 'untrusted-host') {
-          const seenTimes = hostPolicyAuditGate('host|untrusted-host');
-          if (seenTimes > 1) {
-            serverLogger.debug(`🛡️ 请求 Host 被忽略：重复检测（第 ${seenTimes} 次 · 非回环监听未配置 allowedHosts）`);
-          } else {
-            serverLogger.warn('🛡️ 未鉴权请求的 Host 已忽略（非回环监听未配置 allowedHosts · 防缓存投毒）');
-          }
-        }
-        // 请求 Host 不进入构建输入，也不进入 L2 缓存键：
-        // 缓存产物保持 Host 无关（cron / 预热 / 各客户端共享同一内容键），
-        // Host 派生的直连规则与 fake-ip-filter 在交付期由 delivery-overlay 叠加。
-        const requestHosts = hostResolution.hosts;
-
-        const debugMode = reqUrl.searchParams.get('debug') === '1';
-        const isRefreshParam = reqUrl.searchParams.get('refresh') === '1' || reqUrl.searchParams.get('force') === '1';
-        const refreshCooldownSec = typeof localConfig.refreshCooldown === 'number'
-          ? Math.max(0, localConfig.refreshCooldown)
-          : 15;
-
-        let forceRefresh = false;
-        if (isRefreshParam) {
-          const refreshKey = configUrl || (subUrls.length > 0 ? subUrls.join(',') : 'local');
-          const now = Date.now();
-          const lastTime = lastRefreshTimes.get(refreshKey) || 0;
-          const elapsedSec = (now - lastTime) / 1000;
-
-          if (refreshCooldownSec > 0 && elapsedSec < refreshCooldownSec) {
-            const remainingSec = Math.ceil(refreshCooldownSec - elapsedSec);
-            serverLogger.info(`⏳ 刷新冷却中（剩余 ${formatDuration(remainingSec * 1000)}），直接返回最新缓存 <- ${clientIpForLog}`);
-            forceRefresh = false;
-          } else {
-            lastRefreshTimes.set(refreshKey, now);
-            if (lastRefreshTimes.size > 200) {
-              lastRefreshTimes.clear();
-              lastRefreshTimes.set(refreshKey, now);
-            }
-            forceRefresh = true;
-            serverLogger.info(`🔄 收到强制刷新请求，绕过缓存直接回源 <- ${clientIpForLog}`);
-          }
-        }
-
-        // 交付形态 fail-closed：非法 mode 直接 400，不进入构建、不产生缓存键
-        let outputMode;
-        try {
-          outputMode = normalizeOutputMode(reqUrl.searchParams.get('mode') || userConfig.outputMode);
-        } catch (err) {
-          if (err && err.code === 'INVALID_OUTPUT_MODE') {
-            res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
-            res.end(`Bad Request: ${err.message}`);
-            return;
-          }
-          throw err;
-        }
-        const buildLogger = serverLogger.child('Server');
-        const localOnly = !configUrl && subUrls.length === 0;
-
-        // 捕获引擎本次实际采用的缓存状态与产物健康元数据
-        let actualCacheStatus = 'bypass';
-        let servedMeta = { degraded: false, failedTags: [], staleTags: [] };
-        const result = await buildProfile(userConfig, {
-          production: true,
-          debug: debugMode,
-          mode: outputMode,
-          forceRefresh,
-          logger: buildLogger,
-          onCacheStatus: (status, payload) => {
-            actualCacheStatus = status;
-            if (payload && typeof payload.degraded === 'boolean') {
-              servedMeta = {
-                degraded: payload.degraded,
-                failedTags: Array.isArray(payload.failedTags) ? payload.failedTags : [],
-                staleTags: Array.isArray(payload.staleTags) ? payload.staleTags : []
-              };
-            }
-          },
-          onBuildOutcome: (outcome) => {
-            if (localOnly) {
-              recordBuildHealth(outcome);
-            }
-            if (outcome) {
-              servedMeta = {
-                degraded: outcome.degraded === true,
-                failedTags: Array.isArray(outcome.failedTags) ? outcome.failedTags : [],
-                staleTags: Array.isArray(outcome.staleTags) ? outcome.staleTags : []
-              };
-            }
-          }
-        });
-        const { userInfo } = result;
-        let yamlStr = result.yamlStr;
-
-        const effectiveFailedTags = Array.from(new Set([
-          ...servedMeta.failedTags,
-          ...(localOnly && !servedMeta.degraded ? buildHealth.failedTags : [])
-        ]));
-        const effectiveStaleTags = Array.from(new Set([
-          ...servedMeta.staleTags,
-          ...(localOnly && !servedMeta.degraded ? buildHealth.staleTags : [])
-        ]));
-
-        // 交付期叠加：请求 Host 的直连规则 / fake-ip-filter，以及「当前服务旧缓存」提示。
-        // 缓存产物保持 Host 无关，叠加只发生在克隆副本上。
-        if (outputMode === 'config') {
-          const noticeTags = (localOnly && buildHealth.degraded && !servedMeta.degraded)
-            ? [...buildHealth.failedTags, ...buildHealth.staleTags]
-            : [];
-          yamlStr = renderDelivery(result, {
-            hosts: requestHosts,
-            noticeTags,
-            enableDashboard: userConfig.enableDashboard !== false,
-            convertText: (userConfig.enableChineseConvert && chineseConvert.isAvailable())
-              ? (userConfig.chineseConvertMode === 's2t' ? chineseConvert.toTraditional : chineseConvert.toSimplified)
-              : null
-          });
-        }
-
-        const isReport = outputMode === 'report';
-        const headers = {
-          'Content-Type': isReport ? 'application/json; charset=utf-8' : 'text/yaml; charset=utf-8',
-          'Profile-Update-Interval': '24',
-          'Profile-Web-Page-Url': 'https://github.com/XiaoM-OVO/Mihomo-Toolkit',
-          'Server': `Mihomo-Toolkit/v${pkg.version}`,
-          'X-Cache': mapCacheStatusToHeader(actualCacheStatus)
-        };
-
-        if (servedMeta.degraded || (localOnly && buildHealth.degraded)) {
-          headers['X-Degraded'] = '1';
-        }
-        if (effectiveFailedTags.length > 0) {
-          headers['X-Failed-Subs'] = encodeDeliveryTags(effectiveFailedTags);
-        }
-        if (effectiveStaleTags.length > 0) {
-          headers['X-Stale-Subs'] = encodeDeliveryTags(effectiveStaleTags);
-        }
-
-        if (userInfo && (userInfo.total > 0 || userInfo.expire > 0)) {
-          headers['Subscription-Userinfo'] = `upload=${userInfo.upload}; download=${userInfo.download}; total=${userInfo.total}; expire=${userInfo.expire}`;
-        }
-
-        responseCacheStatus = headers['X-Cache'];
-        res.writeHead(200, headers);
-        res.end(isReport && result.report ? JSON.stringify(result.report, null, 2) : yamlStr);
-      } catch (err) {
-        // 仅记录日志，不回显内部错误细节（避免泄漏本地路径、上游状态等实现信息）
-        if (err && err.isBackoff) {
-          // 退避期主动跳过请求，不是真实回源失败；响应语义保持不变
-          serverLogger.warn(`⏳ 配置构建因订阅退避而跳过回源 ${reqId}：${err.message}`);
-        } else {
-          serverLogger.error(`❌ 配置构建异常 ${reqId}：${err.message}`);
-        }
-        res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('Server Internal Error: profile build failed. See server logs for details.');
-      } finally {
-        activeBuilds--;
-      }
+      await handleSubscriptionRequest(ctx, req, res, reqUrl);
       return;
     }
 
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end(`Mihomo-Toolkit v${pkg.version} Server is running.\n\nUsage:\n  /sub?url=<subscription_url>\n  /sub?config=<remote_config_url>\n`);
-  });
+  };
+}
 
-  /**
-   * 平滑退出与连接排空 (Graceful Shutdown)
-   * 1. 标记 isShuttingDown 并停止接入新连接
-   * 2. 清理闲置 keep-alive 连接
-   * 3. 排空进行中的构建任务 (activeBuilds) **与后台预热/定时刷新** (isBackgroundRefreshing)
-   * 4. 若超过最大宽限期 (timeoutMs)，强制排空并关闭所有剩余连接
-   *
-   * 关键边界：`server.close()` 的回调在「无在途连接」时会**立即触发**——若单靠它 resolve，
-   * 则会绕过后台刷新排空直接退出（后台刷新写缓存写到一半被 kill）。因此退出条件是
-   * **「连接已全部关闭」 ∧ 「任务已全部排空」** 二者同时满足，任一方先到都只能触发重估、不能直接退出。
-   */
+// ─── 服务生命周期：平滑退出 / 信号 / 启动任务 ──────────────────────────────
+
+/**
+ * 平滑退出与连接排空 (Graceful Shutdown)
+ * 1. 标记 isShuttingDown 并停止接入新连接
+ * 2. 清理闲置 keep-alive 连接
+ * 3. 排空进行中的构建任务 (activeBuilds) **与后台预热/定时刷新** (isBackgroundRefreshing)
+ * 4. 若超过最大宽限期 (timeoutMs)，强制排空并关闭所有剩余连接
+ *
+ * 关键边界：`server.close()` 的回调在「无在途连接」时会**立即触发**——若单靠它 resolve，
+ * 则会绕过后台刷新排空直接退出（后台刷新写缓存写到一半被 kill）。因此退出条件是
+ * **「连接已全部关闭」 ∧ 「任务已全部排空」** 二者同时满足，任一方先到都只能触发重估、不能直接退出。
+ */
+function attachGracefulShutdown(server, ctx) {
+  let shutdownPromise = null;
   server.closeGracefully = function closeGracefully(timeoutMs = 10000) {
     if (shutdownPromise) return shutdownPromise;
-    isShuttingDown = true;
-    serverLogger.info('🛑 收到停止信号，平滑关闭中（等待在途请求排空）');
+    ctx.runtime.isShuttingDown = true;
+    ctx.serverLogger.info('🛑 收到停止信号，平滑关闭中（等待在途请求排空）');
 
     shutdownPromise = new Promise((resolve) => {
       let resolved = false;
@@ -927,7 +1071,7 @@ function startServer(options = {}) {
       };
 
       // 排空判定：构建任务清零 **且** 后台刷新结束
-      const isDrained = () => activeBuilds <= 0 && !isBackgroundRefreshing;
+      const isDrained = () => ctx.runtime.activeBuilds <= 0 && !ctx.runtime.isBackgroundRefreshing;
       const maybeResolve = () => {
         if (connectionClosed && isDrained()) doResolve();
       };
@@ -953,14 +1097,14 @@ function startServer(options = {}) {
       const checkDrain = () => {
         if (resolved) return;
         if (isDrained() && connectionClosed) {
-          serverLogger.info('👋 服务已安全关闭，所有任务已排空');
+          ctx.serverLogger.info('👋 服务已安全关闭，所有任务已排空');
           if (typeof server.closeIdleConnections === 'function') {
             server.closeIdleConnections();
           }
           doResolve();
         } else if (Date.now() - startTime >= timeoutMs) {
-          const stillRefreshing = isBackgroundRefreshing ? ' (后台刷新进行中)' : '';
-          serverLogger.warn(`⚠️ 平滑退出超时（${timeoutMs}ms），仍有 ${activeBuilds} 个任务未结束${stillRefreshing}，强制关闭连接`);
+          const stillRefreshing = ctx.runtime.isBackgroundRefreshing ? ' (后台刷新进行中)' : '';
+          ctx.serverLogger.warn(`⚠️ 平滑退出超时（${timeoutMs}ms），仍有 ${ctx.runtime.activeBuilds} 个任务未结束${stillRefreshing}，强制关闭连接`);
           if (typeof server.closeAllConnections === 'function') {
             server.closeAllConnections();
           }
@@ -976,13 +1120,16 @@ function startServer(options = {}) {
 
     return shutdownPromise;
   };
+}
 
+/** 注册 SIGTERM / SIGINT 信号处理与平滑退出入口；server 'close' 时移除监听器 */
+function registerShutdownSignals(server, ctx, options) {
   const handleSignal = async (signal) => {
-    serverLogger.info(`🛑 收到 ${signal} 信号，开始平滑退出`);
+    ctx.serverLogger.info(`🛑 收到 ${signal} 信号，开始平滑退出`);
     try {
       await server.closeGracefully(options.shutdownTimeoutMs || 10000);
     } catch (err) {
-      serverLogger.error(`❌ 平滑关闭过程发生异常：${err.message}`);
+      ctx.serverLogger.error(`❌ 平滑关闭过程发生异常：${err.message}`);
     }
     if (require.main === module || options.exitOnSignal) {
       process.exit(0);
@@ -1006,53 +1153,124 @@ function startServer(options = {}) {
       signalListenersRegistered = false;
     }
   });
+}
+
+/**
+ * 非回环监听时输出启动安全姿态提示：allowedHosts 白名单、受信反代与 authToken 鉴权状态。
+ */
+function logListenSecurityPosture(ctx) {
+  const { serverLogger, host, authTokenAtStartup } = ctx;
+  const localConfig = ctx.configState.localConfig;
+
+  const allowedHostsAtStartup = normalizeSubDomains(localConfig.allowedHosts);
+  if (localConfig.allowedHosts && allowedHostsAtStartup.length === 0) {
+    serverLogger.warn('⚠️ allowedHosts 配置无有效条目（已全部忽略）：请求 Host 一律不参与 subDomain 推导');
+  } else if (allowedHostsAtStartup.length > 0) {
+    serverLogger.info(`🛡️ allowedHosts 白名单已生效（${allowedHostsAtStartup.length} 条规则）：仅白名单内 Host 参与 subDomain 推导`);
+  } else {
+    serverLogger.warn('⚠️ 未配置 allowedHosts：仅已鉴权请求采信 Host（未鉴权忽略 · 防缓存投毒）');
+  }
+  const trustedProxiesAtStartup = normalizeProxyRules(localConfig.trustedProxies);
+  if (localConfig.trustedProxies && trustedProxiesAtStartup.length === 0) {
+    serverLogger.warn('⚠️ trustedProxies 配置无有效条目（已全部忽略）：来源 IP 仅取直连地址');
+  } else if (trustedProxiesAtStartup.length > 0) {
+    serverLogger.info(`🛡️ 受信反代已配置（${trustedProxiesAtStartup.length} 条规则）：仅当直连地址命中时才采信 X-Forwarded-For`);
+  } else {
+    serverLogger.info('🛡️ 未配置 trustedProxies：来源 IP 仅取直连地址，X-Forwarded-For 将被忽略（防伪造）');
+  }
+  if (authTokenAtStartup) {
+    serverLogger.warn(`⚠️ 服务监听在非回环地址 ${host}，已启用 authToken 鉴权；请确认该端口不面向不可信网络开放。`);
+  } else {
+    serverLogger.warn(
+      `🚨 服务监听在非回环地址 ${host} 且未配置 authToken：已自动拒绝 ?url= / ?config= 参数请求（fail-closed）。\n` +
+      `   如需开放参数化订阅转换，请设置 AUTH_TOKEN 环境变量或 config.yaml 的 authToken。`
+    );
+  }
+}
+
+/**
+ * 启动后台任务：条件性预热订阅快照（L1）与按 autoRefreshInterval 轮询回源，
+ * 两类任务共享 runGuardedBackgroundRefresh 的防重叠互斥保护。
+ */
+function scheduleBackgroundTasks(server, ctx) {
+  const { serverLogger, options } = ctx;
+  const localConfig = ctx.configState.localConfig;
+
+  const hasLocalSubs = Array.isArray(localConfig.subscriptions) && localConfig.subscriptions.length > 0;
+  const enableWarmup = options.enableWarmup ?? (localConfig.enableWarmup === true || (Number(localConfig.autoRefreshInterval) > 0 && localConfig.enableWarmup !== false));
+  if (enableWarmup && hasLocalSubs) {
+    setImmediate(async () => {
+      await runGuardedBackgroundRefresh(ctx, 'Warmup', '🔥 服务已启动，后台预热订阅快照');
+    });
+  }
+
+  const autoRefreshIntervalSec = Number(options.autoRefreshInterval ?? localConfig.autoRefreshInterval) || 0;
+  if (autoRefreshIntervalSec > 0 && hasLocalSubs) {
+    serverLogger.info(`⏰ 已启用后台自动轮询（每 ${formatDuration(autoRefreshIntervalSec * 1000)} 回源一次）`);
+    const intervalId = setInterval(async () => {
+      await runGuardedBackgroundRefresh(ctx, 'Cron', `⏰ 触发后台定时更新（每 ${formatDuration(autoRefreshIntervalSec * 1000)}）`);
+    }, autoRefreshIntervalSec * 1000);
+    intervalId.unref?.();
+    server.on('close', () => clearInterval(intervalId));
+  }
+}
+
+function startServer(options = {}) {
+  const PORT = options.port !== undefined ? options.port : (process.env.PORT || 3000);
+  // 默认仅监听回环：常驻服务承载「可发起外部请求 + 可读取本地订阅文件」的能力，
+  // 默认暴露到全网卡会让局域网/公网直接获得一个开放订阅中继。
+  const HOST = options.host || process.env.HOST || '127.0.0.1';
+  const CONFIG_PATH = options.configPath || process.env.CONFIG_PATH || path.resolve(process.cwd(), 'config.yaml');
+
+  // 启动阶段配置即损坏时 loadInitialConfigState fail-closed 抛出，拒绝带病启动
+  const { localConfig, lastConfigMtime } = loadInitialConfigState(options, CONFIG_PATH);
+  const serverLogger = createServerLogger(options, localConfig);
+
+  // 最近一次构建的订阅健康快照：供 /healthz 输出订阅连通度（避免暴露逐条 URL 明文与错误细节）
+  const buildHealth = {
+    lastBuildAt: 0,
+    lastBuildOk: false,
+    hasFailedSub: false,
+    hasTerminalFailure: false,
+    degraded: false,
+    usableSubCount: 0,
+    failedSubCount: 0,
+    staleSubCount: 0,
+    // 仅保留订阅标识用于交付期降级提示，绝不携带 URL
+    failedTags: [],
+    staleTags: []
+  };
+
+  // 各阶段共享的设置通道：启动期不可变项 + 显式可变运行态（configState / runtime）
+  const ctx = {
+    options,
+    port: PORT,
+    host: HOST,
+    configPath: CONFIG_PATH,
+    boundLoopback: isLoopbackHost(HOST),
+    authTokenAtStartup: process.env.AUTH_TOKEN || localConfig.authToken || '',
+    maxConcurrentBuilds: Number(localConfig.maxConcurrentBuilds) > 0 ? Number(localConfig.maxConcurrentBuilds) : 8,
+    serverLogger,
+    // 配置热重载状态：localConfig / lastConfigMtime / reloadFlight 由 getOrReloadConfig 维护
+    configState: { localConfig, lastConfigMtime, reloadFlight: null },
+    // 请求运行态：并发构建计数、访问日志序号、关停与后台刷新标志
+    runtime: { activeBuilds: 0, requestSeq: 0, isShuttingDown: false, isBackgroundRefreshing: false },
+    buildHealth,
+    // 刷新冷却键：refreshKey -> 上次强制刷新时间
+    lastRefreshTimes: new Map(),
+    overloadAuditGate: createRepeatGate(50)
+  };
+
+  const server = http.createServer(createRequestHandler(ctx));
+  attachGracefulShutdown(server, ctx);
+  registerShutdownSignals(server, ctx, options);
 
   server.listen(PORT, HOST, () => {
     serverLogger.info(`🚀 Mihomo-Toolkit v${pkg.version} 服务已就绪，监听 http://${HOST}:${PORT}`);
-    if (!BOUND_LOOPBACK) {
-      const allowedHostsAtStartup = normalizeSubDomains(localConfig.allowedHosts);
-      if (localConfig.allowedHosts && allowedHostsAtStartup.length === 0) {
-        serverLogger.warn('⚠️ allowedHosts 配置无有效条目（已全部忽略）：请求 Host 一律不参与 subDomain 推导');
-      } else if (allowedHostsAtStartup.length > 0) {
-        serverLogger.info(`🛡️ allowedHosts 白名单已生效（${allowedHostsAtStartup.length} 条规则）：仅白名单内 Host 参与 subDomain 推导`);
-      } else {
-        serverLogger.warn('⚠️ 未配置 allowedHosts：仅已鉴权请求采信 Host（未鉴权忽略 · 防缓存投毒）');
-      }
-      const trustedProxiesAtStartup = normalizeProxyRules(localConfig.trustedProxies);
-      if (localConfig.trustedProxies && trustedProxiesAtStartup.length === 0) {
-        serverLogger.warn('⚠️ trustedProxies 配置无有效条目（已全部忽略）：来源 IP 仅取直连地址');
-      } else if (trustedProxiesAtStartup.length > 0) {
-        serverLogger.info(`🛡️ 受信反代已配置（${trustedProxiesAtStartup.length} 条规则）：仅当直连地址命中时才采信 X-Forwarded-For`);
-      } else {
-        serverLogger.info('🛡️ 未配置 trustedProxies：来源 IP 仅取直连地址，X-Forwarded-For 将被忽略（防伪造）');
-      }
-      if (authTokenAtStartup) {
-        serverLogger.warn(`⚠️ 服务监听在非回环地址 ${HOST}，已启用 authToken 鉴权；请确认该端口不面向不可信网络开放。`);
-      } else {
-        serverLogger.warn(
-          `🚨 服务监听在非回环地址 ${HOST} 且未配置 authToken：已自动拒绝 ?url= / ?config= 参数请求（fail-closed）。\n` +
-          `   如需开放参数化订阅转换，请设置 AUTH_TOKEN 环境变量或 config.yaml 的 authToken。`
-        );
-      }
+    if (!ctx.boundLoopback) {
+      logListenSecurityPosture(ctx);
     }
-
-    const hasLocalSubs = Array.isArray(localConfig.subscriptions) && localConfig.subscriptions.length > 0;
-    const enableWarmup = options.enableWarmup ?? (localConfig.enableWarmup === true || (Number(localConfig.autoRefreshInterval) > 0 && localConfig.enableWarmup !== false));
-    if (enableWarmup && hasLocalSubs) {
-      setImmediate(async () => {
-        await runGuardedBackgroundRefresh('Warmup', '🔥 服务已启动，后台预热订阅快照');
-      });
-    }
-
-    const autoRefreshIntervalSec = Number(options.autoRefreshInterval ?? localConfig.autoRefreshInterval) || 0;
-    if (autoRefreshIntervalSec > 0 && hasLocalSubs) {
-      serverLogger.info(`⏰ 已启用后台自动轮询（每 ${formatDuration(autoRefreshIntervalSec * 1000)} 回源一次）`);
-      const intervalId = setInterval(async () => {
-        await runGuardedBackgroundRefresh('Cron', `⏰ 触发后台定时更新（每 ${formatDuration(autoRefreshIntervalSec * 1000)}）`);
-      }, autoRefreshIntervalSec * 1000);
-      intervalId.unref?.();
-      server.on('close', () => clearInterval(intervalId));
-    }
+    scheduleBackgroundTasks(server, ctx);
   });
 
   return server;
