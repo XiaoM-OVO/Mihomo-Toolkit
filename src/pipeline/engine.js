@@ -196,22 +196,14 @@ function isInRevalidateBackoff(cacheKey) {
   return Date.now() < entry.until;
 }
 
-/**
- * 实际流水线执行函数 (内部核心工作单元)
- * 必须在开始异步工作前由调用方分配 generation
- */
-async function executeBuildPipeline({
-  userConfig,
-  options,
-  logger,
-  cacheKey,
-  enableCache,
-  generation
-}) {
-  const ioLogger = typeof logger.child === 'function' ? logger.child('IO') : logger;
-  const cleanLogger = typeof logger.child === 'function' ? logger.child('Cleaner') : logger;
-  const stratLogger = typeof logger.child === 'function' ? logger.child('Strategy') : logger;
+// ─── 构建流水线阶段函数 (executeBuildPipeline 的拆解单元) ─────────────────────
 
+/**
+ * 前置准备阶段：交付形态解析 (config | nodes | report)、资源安全配额防御、
+ * 简繁转换预处理与生产环境脱敏红线。所有 fail-closed 校验不通过都直接抛出异常，
+ * 不得进入后续流水线；启用简繁转换时返回的 userConfig 已被深转换改写。
+ */
+function prepareBuildContext({ userConfig, options, logger }) {
   // 1. 交付形态解析: config | nodes | report
   const outputMode = normalizeOutputMode(options.mode || userConfig.outputMode || 'config');
 
@@ -248,7 +240,18 @@ async function executeBuildPipeline({
     throw new Error('[Security] redactLevel=off 不允许在生产环境使用！');
   }
 
-  // 4. Step 1: 订阅拉取与预处理网关 (IO 阶段)
+  return { userConfig, outputMode, securityLimits };
+}
+
+/**
+ * 订阅拉取与预处理网关阶段 (IO 阶段)：拉取全部订阅源后完成摄入收尾 ——
+ * 归并逐订阅健康快照（仅保留标识用于监控/日志，严禁携带订阅 URL）、
+ * 推导降级语义与 Profile 缓存发布许可、按「旧缓存兜底输入」的 LKG 到期时刻
+ * 收敛快照寿命单一时钟，并执行节点量配额二次校验。
+ * 返回 ingest 摄入快照（源骨架 / DNS 资产 / 订阅信息 + 健康度语义 + 发布许可），
+ * 供下游清洗阶段与各 Checkpoint 收口使用。
+ */
+async function runIngestionStage({ userConfig, options, outputMode, logger, enableCache, cacheKey, generation, securityLimits }) {
   const {
     sourceSkeleton,
     dnsAssets,
@@ -262,7 +265,7 @@ async function executeBuildPipeline({
     subscriptions: userConfig.subscriptions,
     userConfig,
     options,
-    logger: ioLogger,
+    logger,
     dashboard,
     outputMode
   });
@@ -305,37 +308,34 @@ async function executeBuildPipeline({
   });
   if (nodeLimitErr) throw nodeLimitErr;
 
-  // ─── 🛑 Checkpoint 0: 仅拉取原始订阅快照（启动预热专用早退截断） ───
-  // 预热阶段尚无客户端真实请求，无需提前生成具体交付视图。
-  // 这里只保留 processSubscriptionSources 刚写入的原始订阅快照（L1，按订阅 URL 共享），
-  // 既不组装产物也不写 Profile 缓存（L2）；客户端首次请求时直接命中新鲜的 L1 内容，
-  // 跳过网络拉取，组装出与 Host 解耦的 L2 内容产物，后续跨 Host 请求均可共享复用。
-  if (options.fetchOnly === true) {
-    ioLogger.debug('🔥 预热模式：仅回源并写入 L1 原始订阅快照，跳过节点清洗与产物组装');
-    return {
-      result: { yamlStr: '', proxies: [], meta: null },
-      hasFailedSub,
-      hasTerminalFailure,
-      published: false,
-      usableSubCount,
-      degraded,
-      failedTags,
-      staleTags,
-      fetchOnly: true
-    };
-  }
+  return {
+    sourceSkeleton,
+    dnsAssets,
+    collectedSubInfos,
+    hasFailedSub,
+    hasTerminalFailure,
+    usableSubCount,
+    failedTags,
+    staleTags,
+    degraded,
+    canPublish,
+    cacheMeta
+  };
+}
 
-  // 5. Step 2: 节点标准化清洗与打标 (Core 纯算法阶段)
-  const nodeConfig = { ...userConfig };
-
+/**
+ * 节点标准化清洗与打标阶段 (Core 纯算法阶段)：
+ * 执行 nodes 管线并输出清洗统计日志（去重 / 过滤 / 裂分明细仅在非零时展开）。
+ */
+async function runCleaningStage({ sourceSkeleton, userConfig, logger }) {
   const {
     proxies: cleanProxies,
     classifiedNodes,
     meta
   } = await runNodesPipeline(sourceSkeleton.proxies, {
-    ...nodeConfig,
+    ...userConfig,
     withClassified: true,
-    logger: cleanLogger
+    logger
   });
 
   const stats = meta?.stats;
@@ -345,51 +345,57 @@ async function executeBuildPipeline({
     if (stats.discardedCount > 0) details.push(`过滤 ${stats.discardedCount}`);
     if (stats.fissionCount > 0) details.push(`裂变 ${stats.fissionCount}`);
     const detailStr = details.length > 0 ? `（${details.join(' · ')}）` : '';
-    cleanLogger.info(`✅ 节点清洗完成：${stats.total} 输入 ➔ ${cleanProxies.length} 有效${detailStr}`);
+    logger.info(`✅ 节点清洗完成：${stats.total} 输入 ➔ ${cleanProxies.length} 有效${detailStr}`);
   }
 
-  // ─── 🛑 Checkpoint 1: 交付纯净节点 (nodes 模式早退截断) ───
-  if (outputMode === 'nodes') {
-    const nodesResult = {
-      yamlStr: yaml.stringify({ proxies: cleanProxies }),
-      proxies: cleanProxies,
-      meta,
-      outputData: { proxies: cleanProxies }
-    };
-    let published = false;
-    if (canPublish) {
-      published = profileCache.set(cacheKey, nodesResult, cacheMeta) === true;
-    }
-    return { result: nodesResult, hasFailedSub, hasTerminalFailure, published, usableSubCount, degraded, failedTags, staleTags };
-  }
+  return { cleanProxies, classifiedNodes, meta };
+}
 
-  // ─── 🛑 Checkpoint 2: 交付审计报告 (report 模式早退截断) ───
-  if (outputMode === 'report') {
-    const reportData = buildAuditReport(meta, cleanProxies);
-    const reportResult = {
-      yamlStr: JSON.stringify(reportData, null, 2),
-      proxies: cleanProxies,
-      meta,
-      report: reportData
-    };
-    let published = false;
-    if (canPublish) {
-      published = profileCache.set(cacheKey, reportResult, cacheMeta) === true;
-    }
-    return { result: reportResult, hasFailedSub, hasTerminalFailure, published, usableSubCount, degraded, failedTags, staleTags };
+/**
+ * 交付收口：按发布许可写入 Profile 缓存（严格代际防护；仅当有可用订阅时才发布，
+ * 全部失败时保留旧快照），并组装统一的 outcome 元数据（result + published + 健康度）。
+ * delivered 缺省与缓存产物为同一引用；config + explain 模式下交付产物与缓存产物不同。
+ */
+function finalizeBuildOutcome({ result, delivered = result, ingest, cacheKey }) {
+  let published = false;
+  if (ingest.canPublish) {
+    published = profileCache.set(cacheKey, result, ingest.cacheMeta) === true;
   }
+  const {
+    hasFailedSub,
+    hasTerminalFailure,
+    usableSubCount,
+    degraded,
+    failedTags,
+    staleTags
+  } = ingest;
+  return {
+    result: delivered,
+    hasFailedSub,
+    hasTerminalFailure,
+    published,
+    usableSubCount,
+    degraded,
+    failedTags,
+    staleTags
+  };
+}
 
-  // ─── 🛑 Checkpoint 3: 交付完整配置 (config 模式跑完全程) ───
+/**
+ * config 交付路径 (Checkpoint 3)：跑完策略装配管线产出完整配置产物并收口。
+ * explain 激活摘要只对本次调用有意义：不进缓存，避免后续命中缓存时返回过期决策。
+ */
+function deliverConfigResult({ options, ingest, userConfig, cleanProxies, classifiedNodes, meta, logger, cacheKey }) {
   const explainEnabled = options.explain === true;
   const { yamlStr, banner, outputData, userInfo, invariantViolations, explain } = runConfigPipeline({
-    sourceSkeleton,
-    dnsAssets,
+    sourceSkeleton: ingest.sourceSkeleton,
+    dnsAssets: ingest.dnsAssets,
     cleanProxies,
     classifiedNodes,
-    collectedSubInfos,
+    collectedSubInfos: ingest.collectedSubInfos,
     userConfig,
     explain: explainEnabled,
-    logger: stratLogger
+    logger
   });
 
   const configResult = {
@@ -402,18 +408,111 @@ async function executeBuildPipeline({
     userInfo
   };
 
-  // 写入 LRU 缓存 (严格代际防护；仅当有可用订阅时才发布，全部失败时保留旧快照)
-  let published = false;
-  if (canPublish) {
-    published = profileCache.set(cacheKey, configResult, cacheMeta) === true;
-  }
-
   // 激活摘要只对本次调用有意义：不进缓存，避免后续命中缓存时返回过期决策
   const delivered = explainEnabled
     ? { ...configResult, explain: Array.isArray(explain) ? explain : [] }
     : configResult;
 
-  return { result: delivered, hasFailedSub, hasTerminalFailure, published, usableSubCount, degraded, failedTags, staleTags };
+  return finalizeBuildOutcome({ result: configResult, delivered, ingest, cacheKey });
+}
+
+/**
+ * 实际流水线执行函数 (内部核心工作单元)
+ * 必须在开始异步工作前由调用方分配 generation
+ *
+ * 阶段串联：前置准备 → 订阅摄入 (IO) → 节点清洗 (Core) → 按交付形态 Checkpoint 截断刹车
+ * （fetchOnly 预热 / nodes / report 三类早退与 config 全程交付共用同一收口）
+ */
+async function executeBuildPipeline({
+  userConfig,
+  options,
+  logger,
+  cacheKey,
+  enableCache,
+  generation
+}) {
+  const ioLogger = typeof logger.child === 'function' ? logger.child('IO') : logger;
+  const cleanLogger = typeof logger.child === 'function' ? logger.child('Cleaner') : logger;
+  const stratLogger = typeof logger.child === 'function' ? logger.child('Strategy') : logger;
+
+  // 1-3. 前置准备：交付形态解析、资源安全配额防御、简繁转换预处理、生产环境脱敏红线
+  const prepared = prepareBuildContext({ userConfig, options, logger });
+  userConfig = prepared.userConfig;
+  const { outputMode, securityLimits } = prepared;
+
+  // 4. Step 1: 订阅拉取与预处理网关 (IO 阶段)，含健康快照归并与节点量配额二次校验
+  const ingest = await runIngestionStage({
+    userConfig,
+    options,
+    outputMode,
+    logger: ioLogger,
+    enableCache,
+    cacheKey,
+    generation,
+    securityLimits
+  });
+
+  // ─── 🛑 Checkpoint 0: 仅拉取原始订阅快照（启动预热专用早退截断） ───
+  // 预热阶段尚无客户端真实请求，无需提前生成具体交付视图。
+  // 这里只保留 processSubscriptionSources 刚写入的原始订阅快照（L1，按订阅 URL 共享），
+  // 既不组装产物也不写 Profile 缓存（L2）；客户端首次请求时直接命中新鲜的 L1 内容，
+  // 跳过网络拉取，组装出与 Host 解耦的 L2 内容产物，后续跨 Host 请求均可共享复用。
+  if (options.fetchOnly === true) {
+    ioLogger.debug('🔥 预热模式：仅回源并写入 L1 原始订阅快照，跳过节点清洗与产物组装');
+    return {
+      result: { yamlStr: '', proxies: [], meta: null },
+      hasFailedSub: ingest.hasFailedSub,
+      hasTerminalFailure: ingest.hasTerminalFailure,
+      published: false,
+      usableSubCount: ingest.usableSubCount,
+      degraded: ingest.degraded,
+      failedTags: ingest.failedTags,
+      staleTags: ingest.staleTags,
+      fetchOnly: true
+    };
+  }
+
+  // 5. Step 2: 节点标准化清洗与打标 (Core 纯算法阶段)
+  const { cleanProxies, classifiedNodes, meta } = await runCleaningStage({
+    sourceSkeleton: ingest.sourceSkeleton,
+    userConfig,
+    logger: cleanLogger
+  });
+
+  // ─── 🛑 Checkpoint 1: 交付纯净节点 (nodes 模式早退截断) ───
+  if (outputMode === 'nodes') {
+    const nodesResult = {
+      yamlStr: yaml.stringify({ proxies: cleanProxies }),
+      proxies: cleanProxies,
+      meta,
+      outputData: { proxies: cleanProxies }
+    };
+    return finalizeBuildOutcome({ result: nodesResult, ingest, cacheKey });
+  }
+
+  // ─── 🛑 Checkpoint 2: 交付审计报告 (report 模式早退截断) ───
+  if (outputMode === 'report') {
+    const reportData = buildAuditReport(meta, cleanProxies);
+    const reportResult = {
+      yamlStr: JSON.stringify(reportData, null, 2),
+      proxies: cleanProxies,
+      meta,
+      report: reportData
+    };
+    return finalizeBuildOutcome({ result: reportResult, ingest, cacheKey });
+  }
+
+  // ─── 🛑 Checkpoint 3: 交付完整配置 (config 模式跑完全程) ───
+  return deliverConfigResult({
+    options,
+    ingest,
+    userConfig,
+    cleanProxies,
+    classifiedNodes,
+    meta,
+    logger: stratLogger,
+    cacheKey
+  });
 }
 
 /**
