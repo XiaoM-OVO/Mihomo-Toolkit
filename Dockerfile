@@ -3,7 +3,7 @@
 # Lightweight, Multi-arch, Secure Alpine Node.js Runner
 # ------------------------------------------------------------------------------
 
-FROM node:20-alpine AS runner
+FROM node:26-alpine AS runner
 
 # 设置生产环境变量
 ENV NODE_ENV=production \
