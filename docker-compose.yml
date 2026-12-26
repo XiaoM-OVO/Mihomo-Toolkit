@@ -18,3 +18,8 @@ services:
     volumes:
       # 挂载本地配置文件（若不存在可先 cp config.example.yaml config.yaml）
       - ./config.yaml:/app/config.yaml:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
