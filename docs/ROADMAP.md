@@ -195,6 +195,16 @@ M3.B 的设计不变量、两表 DSL 契约、迁移对照与验收标准（10.1
 
 ---
 
+## 👥 多租户与自助配置候选（设计草案）
+
+> 需求来源：多人共用常驻服务；只读多租户会让每个用户改配置都得找管理员，因此拆分「服务端层 / 用户层」并支持用户自助编辑自己的 profile。完整草案见 [MULTI_TENANT.md](MULTI_TENANT.md)（未冻结，待拍板后分期实施）。
+
+- Phase 1：多 token → 多 profile（token 只存哈希、`ProfileRuntime` 拆分、缓存按 profile 隔离、配额与 `/healthz` 分级、CLI 用户管理）；
+- Phase 2：`/manage` 自助编辑（会话 Cookie + CSRF、结构化表单、离线校验门禁、原子写 + 备份 + 审计、预览激活摘要）；
+- Phase 3（可选）：整份用户层 YAML 编辑 + diff、版本历史 / 回滚。
+
+---
+
 ## 🗂️ 历史与明细
 
 - [实现路径收敛记录（6 项已闭环）](history/implementation-convergence.md)
