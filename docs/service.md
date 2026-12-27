@@ -39,9 +39,9 @@ HOST=0.0.0.0 PORT=8080 CONFIG_PATH=/path/to/my-config.yaml AUTH_TOKEN=your-token
 
 > **Token 传递方式**：`?token=xxx` 会随完整 URL 落入 nginx / Caddy / CDN 等反代的访问日志与浏览器历史，HTTPS 只保护传输过程。客户端支持自定义请求头时请改用 `Authorization: Bearer xxx`；只能走 URL 时，请在反代日志格式中屏蔽查询串（如 nginx 的 `log_format` 去掉 `$request` 中的 `$args`）。本服务自身日志始终将 token 脱敏为 `***`。
 
-## 多租户（Phase 1：账号登记表 + profile 隔离）
+## 多租户（Phase 1 账号登记表 + profile 隔离；Phase 2 `/manage` 自助配置）
 
-服务端支持多 profile 隔离运行。**未配置账号登记表时保持原有单 token 行为，输出与现有测试逐字节一致**；只有 `PROFILES_DIR/registry.yaml`（`PROFILES_DIR` 默认 `./data`，支持 `--profiles-dir` / `profilesDir` 覆盖）存在时，才进入多租户模式。
+服务端支持多 profile 隔离运行。**未配置账号登记表时保持原有单 token 行为，输出与现有测试逐字节一致**；只有 `PROFILES_DIR/registry.yaml`（`PROFILES_DIR` 默认 `./data`，支持 `--profiles-dir` / `profilesDir` 覆盖）存在时，才进入多租户模式并挂载 `/manage`。
 
 ### 数据布局与管理员命令
 
@@ -50,6 +50,8 @@ PROFILES_DIR/                       # 默认 ./data
   registry.yaml                     # 账号登记表：只存 token 哈希（sha256:<hex>），不含明文
   profiles/
     <profileId>.yaml                # 用户层配置：只允许 scope: profile 字段
+    <profileId>.history/<ts>.yaml   # 保存前自动备份（默认保留最近 5 版）
+  audit.jsonl                       # 审计日志（JSONL，权限 600，大小上限与轮转）
 ```
 
 ```bash
@@ -64,8 +66,52 @@ PROFILES_DIR/                       # 默认 ./data
 
 - 登记项含 `id / name / role(admin|user) / tokenHash / config / disabled / limits`；`config` 只能指向 `PROFILES_DIR/profiles/` 内的 `.yaml` 文件（目录逃逸与符号链接逃逸一律拒绝）。
 - `add` / `rotate` 只在终端打印一次 `mtk_` 开头的随机 token；服务端只按 `sha256` 哈希索引查找。`revoke` 清空哈希，`disable` 停用账号；两者都会让旧 token 立即返回 401。
-- registry 与 profile 配置都支持运行期热重载：更新 registry 后账号增删、token 轮换/停用立即生效；直接编辑 `profiles/<id>.yaml` 也会按 mtime 重新加载。
-- 完整字段归属与后续 Phase 2 `/manage` 规划见 [MULTI_TENANT.md](MULTI_TENANT.md)。当前 Phase 1 **不提供 `/manage` HTTP 管理面/UI**，账号与配额统一经 CLI 维护。
+- registry 与 profile 配置都支持运行期热重载：更新 registry 后账号增删、token 轮换/停用立即生效；直接编辑 `profiles/<id>.yaml` 也会按文件变化（`mtimeMs + size + ino`）重新加载。
+- CLI 账号操作（`add` / `rotate` / `revoke` / `disable` / `enable`）会向 `PROFILES_DIR/audit.jsonl` 追加审计记录，只记动作/账号/角色，不写 token 明文或完整哈希。
+- 完整字段归属与接口契约见 [MULTI_TENANT.md](MULTI_TENANT.md)；Phase 1 实施记录见 [history/multi-tenant-phase1.md](history/multi-tenant-phase1.md)，Phase 2 见 [history/multi-tenant-phase2.md](history/multi-tenant-phase2.md)。
+
+### 自助管理页 `/manage`（Phase 2）
+
+仅当 `PROFILES_DIR/registry.yaml` 存在时挂载；未启用 registry 时 `/manage` 与 `/manage/api/*` 均返回 404，旧部署行为不变。页面为服务端直接托管的静态资源（零构建工具、零新增依赖、无内联脚本/样式）：
+
+| 路径 | 说明 |
+| :--- | :--- |
+| `GET /manage` / `GET /manage/` | 静态登录与自助管理页面 |
+| `GET /manage/static/app.js` / `app.css` | 前端脚本与样式（与页面同源） |
+
+#### 会话、CSRF 与限速
+
+1. 用户在登录页输入 token，`POST /manage/api/login`（token 只放 JSON 请求体）换取内存会话；响应下发 `HttpOnly; SameSite=Strict` Cookie：本地回环 HTTP 使用 `mtk_session`，HTTPS / 显式 `publicOrigin` / 受信代理下使用 `Secure` 的 `__Host-mtk_session`。是否 HTTPS 由显式配置、TLS socket 或受信代理信息决定，不盲信客户端伪造头；本地调试可显式允许 HTTP。
+2. `/manage` 从不接受 `?token=` 查询串（出现即 400）；现有 `/sub?token=` 仅为客户端兼容保留。
+3. 会话空闲 30 分钟 / 绝对 12 小时过期；重登、token 轮换/吊销或账号停用会立即令旧会话失效（会话绑定 profile 运行态与 `tokenHash`）。重启进程后会话清空，需重新登录。
+4. 写操作（`PUT`、`preview`、`logout`）强制同源 `Origin`/`Referer` 校验与 `X-CSRF-Token` 头（`GET /manage/api/session` 可恢复 CSRF token 与过期时间，不返回 token 明文）。
+5. 登录失败按来源 IP 限速（5 次/分钟），超限返回 429 + `Retry-After`；写接口按 profile+IP 限速（30 次/分钟）。所有响应带 `Cache-Control: no-store`、`no-cache`、`X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`X-Frame-Options: DENY` 与严格 CSP（`default-src 'self'`、`object-src 'none'`、`base-uri 'none'`、`frame-ancestors 'none'`、`form-action 'self'`，无 `unsafe-inline`）。
+6. 非回环部署下，`/manage` 需要 HTTPS（受信反代 TLS 终止或 `manage.secureCookies`/`publicOrigin` 显式配置）；如确需内网明文调试可显式设置 `MANAGE_ALLOW_INSECURE_HTTP=1`（或选项 `manage.allowInsecureHttp`）。公开来源可用 `MANAGE_PUBLIC_ORIGIN=https://your.domain`（或选项 `manage.publicOrigin`）显式固定，Cookie `Secure` 也可用 `MANAGE_COOKIE_SECURE=1/0`（或 `manage.secureCookies`）覆盖。
+
+#### 接口契约
+
+| 方法与路径 | 作用 | 权限 |
+| :--- | :--- | :--- |
+| `POST /manage/api/login` | 请求体 `{ token }` 换取会话 Cookie 与 CSRF token | 公开（限速） |
+| `POST /manage/api/logout` | 销毁会话并清除 Cookie | 会话（CSRF） |
+| `GET /manage/api/session` | 恢复当前会话 CSRF token、过期时间与 profile 摘要（不含 token 明文） | 会话 |
+| `GET /manage/api/profile` | 返回纳管字段元数据、预设清单、当前用户层配置、`etag`；订阅 URL 默认打码，`?reveal=1` 返回本人完整值并写审计 | 会话 |
+| `PUT /manage/api/profile` | 字段级 patch 保存；必须携带 `If-Match`；成功返回新 `ETag` | 会话（CSRF） |
+| `POST /manage/api/profile/preview` | 静态校验草稿（不写盘、不触网、不构建）+ 已保存配置的只读缓存摘要 | 会话（CSRF） |
+| `GET /manage/api/profile/health` | 本人 profile 最近构建健康快照与缓存统计 | 会话 |
+
+错误响应统一为 `{ ok: false, errors: [{ path, code, message }] }`；HTTP 状态码：未知字段/未纳管字段/打码占位符 400、服务端字段 403、配置校验失败（类型/枚举/结构/配额/URL 字面量）422、配置或请求体过大 413、缺失 `If-Match` 428、`etag` 不匹配 409（响应头与响应体带当前 `etag`，需重新加载后保存）。
+
+#### 保存语义、备份与审计
+
+- **字段级 patch**：请求体只包含修改的 dirty 字段；缺省＝保留原值、出现＝覆盖、空数组＝清空列表、可重置字段标量 `null`＝删除该键回退默认。`routingPresets` 为 `preset → 开关` 映射，未列出的预设按当前默认开关处理，带 `direction` 的自定义条目不受开关影响。
+- **写回方式**：读现有文件 → 白名单 patch 合并（YAML Document API 局部更新，保留未纳管字段语义与注释）→ 在归一化副本上执行 `validateProfileDraft`（不把归一化默认值写回文件）→ 备份旧文件到 `profiles/<id>.history/<ts>.yaml` → 同目录临时文件 + fsync + 原子 rename → 备份轮转（保留最近 5 版）→ 追加 `audit.jsonl`。`etag` 比对、patch、校验、写盘、备份与审计均在 per-profile 串行临界区内完成，并发双写只有一个成功，另一个 409。
+- **即时生效**：保存成功后同步更新 profile 运行时配置，`/sub` 立即按新配置构建；非法保存不落盘、不影响仍在生效的旧配置。
+- **打码与 reveal**：`GET` 默认把订阅 URL/URI 替换为 `***REDACTED***`；编辑订阅数组需显式打开页面「显示完整链接」开关重新取得完整值。提交值中若包含打码占位符，返回 400 `masked-value` 且不落盘；`reveal=1` 会写入 `profile_reveal` 审计（仅记录动作/IP，不记录 URL）。
+- **预览**：只做静态校验与归一化摘要（订阅条数、内联节点数、组/路由规模、输出模式）；缓存摘要通过 `ProfileCache.peek` 非变更读取「当前已保存配置」最近缓存条目（时间、剩余 TTL、降级/失败标签、产物规模），不累加命中/未命中统计、不刷新 LRU，明确标注非草稿构建；无缓存时提示保存后访问 `/sub`。草稿产物/激活摘要预览留到 Phase 3。
+- **审计日志**：`PROFILES_DIR/audit.jsonl` 记录 `login` / `login_failed`（只记哈希前缀）/ `logout` / `session_denied` / `profile_reveal` / `profile_save`（结果含 `ok` / `conflict` / `rejected`，只记字段名与错误码，不记字段取值或 token 明文）；文件权限 600，写入前检查大小并在超限时轮转为 `audit.jsonl.1...`。
+- **表单范围**：一期「订阅清单 + 分流预设开关」与二期「常用清洗/重命名开关」（`enableDedupe`、`enableNodeSort`、`removeInfoNodes`、`enableNodeRename`、`renameTemplate`、`strictRegionMatch`）；`groups`、完整 `routing`、`pools`/`exemptGroups`、进程名单的图形化编辑与整份 raw YAML 编辑留到 Phase 3（`pools`/`exemptGroups` 可继续直接编辑文件热重载）。
+- **Docker 持久化**：`docker-compose.yml` 已将 `./data` 挂载到 `/app/data` 并设置 `PROFILES_DIR=/app/data`；未在其中创建 `registry.yaml` 时服务保持旧单 token 模式，行为不变。
 
 ### 鉴权、隔离与配额
 

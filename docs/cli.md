@@ -114,8 +114,10 @@ npm run build
 - **一次性 token**：`add` / `rotate` 只在终端打印一次 `mtk_` 开头的随机 token；registry 只保存 `sha256:<hex>`，服务端按哈希索引鉴权。
 - **热生效**：registry 改动后无需重启服务（服务端按文件变化重新加载并重建 token→profile 索引）；旧 token 在 `rotate` / `revoke` / `disable` 后立即返回 401。
 - **`--from-config`**：先按本地可信配置展开 `include` 与挂载，再仅抽取 `scope: 'profile'` 字段，`include` / `servicesConfigFile` / `authToken` / `dns*` 等服务端字段不会进入用户配置。
+- **审计**：`add` / `rotate` / `revoke` / `disable` / `enable` 成功后追加 `PROFILES_DIR/audit.jsonl`（权限 600、大小上限与轮转），只记动作/账号/角色/结果，不落 token 明文或完整哈希。
+- **与 `/manage` 的分工**：CLI 是账号、token 与配额的管理员入口（`/manage` 不提供管理员后台或账号列表）；`/manage` 是普通用户经本人会话、按字段级表单修改自己 profile 纳管字段的自助入口，两侧共用同一份 registry、profile 配置校验与 `scope: profile` 边界，CLI 仍可直接编辑/热重载 profile 文件。
 - **`user list --json` 契约**：`{ profilesDir, registryPath, count, profiles: [{ id, name, role, disabled, hasToken, tokenHashPrefix, config, limits: { maxConcurrentBuilds, maxSubscriptions } }] }`；其中 `tokenHashPrefix` 仅前 16 个字符（含 `sha256:` 前缀），不暴露完整哈希。
-- 详细权限边界与数据布局见 [MULTI_TENANT.md](MULTI_TENANT.md)。
+- 详细权限边界与数据布局见 [MULTI_TENANT.md](MULTI_TENANT.md)，`/manage` 接口契约见 [service.md](service.md)。
 
 ## `--explain` 激活摘要
 

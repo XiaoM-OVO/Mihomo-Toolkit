@@ -14,10 +14,14 @@ services:
       - HOST=0.0.0.0
       - PORT=3000
       - CONFIG_PATH=/app/config.yaml
+      # 多租户数据目录：存在 registry.yaml 时启用多租户与 /manage，未创建时保持旧单 token 行为
+      - PROFILES_DIR=/app/data
       # - AUTH_TOKEN=your-secure-token # 可选：若对外网暴露或启用动态 ?url= 参数时推荐配置
     volumes:
       # 挂载本地配置文件（若不存在可先 cp config.example.yaml config.yaml）
       - ./config.yaml:/app/config.yaml:ro
+      # 多租户数据持久化：registry.yaml、profiles/（含 .history 备份）与 audit.jsonl
+      - ./data:/app/data
     logging:
       driver: json-file
       options:

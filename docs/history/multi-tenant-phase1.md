@@ -1,6 +1,6 @@
 # 多租户 Phase 1 实施记录（服务端底座）
 
-> 对应设计：[MULTI_TENANT.md](../MULTI_TENANT.md)。本记录只覆盖 Phase 1（服务端隔离底座 + CLI 账号管理）；Phase 2 `/manage` 自助编辑接口与页面尚未实施。
+> 对应设计：[MULTI_TENANT.md](../MULTI_TENANT.md)。本记录只覆盖 Phase 1（服务端隔离底座 + CLI 账号管理）；Phase 2 `/manage` 自助编辑接口与页面已在后续实施（见 [multi-tenant-phase2.md](multi-tenant-phase2.md)）。
 
 ## 范围与结论
 

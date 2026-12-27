@@ -13,14 +13,14 @@
 | [ROADMAP.md](ROADMAP.md) | 当前状态、里程碑与候选改进 |
 | [cli.md](cli.md) | CLI 命令行手册：全部参数、常用范例、`list` / `--explain` JSON 输出契约、`--dry-run` 诊断模式、`user` 账号管理 |
 | [service.md](service.md) | HTTP 订阅服务手册：Docker / Node.js 部署、鉴权与安全姿态、多租户隔离、接入选型、资源配额、缓存容灾 |
-| [security.md](security.md) | 安全模型手册：信任分级与六大核心防护机制 |
+| [security.md](security.md) | 安全模型手册：信任分级与七大核心防护机制 |
 | [faq.md](faq.md) | 常见问题：两线关系、保留原名、容灾 403/502、顶层字段剥离、鉴权 403、客户端接入 |
 
-## 多租户与自助配置（Phase 1 已落地，Phase 2 待开发）
+## 多租户与自助配置（Phase 1 与 Phase 2 均已落地）
 
 | 文档 | 内容 |
 | :--- | :--- |
-| [MULTI_TENANT.md](MULTI_TENANT.md) | 多租户与自助配置设计：多 token→多 profile、字段 scope 分层、管理接口与保存门禁（Phase 1 已实施；`/manage` Phase 2 待开发） |
+| [MULTI_TENANT.md](MULTI_TENANT.md) | 多租户与自助配置设计：多 token→多 profile、字段 scope 分层、`/manage` 会话/保存/预览与备份审计契约（Phase 1 / 2 已实施；Phase 3 可选） |
 
 ## 记录与明细（history/）
 
@@ -35,6 +35,7 @@
 | [history/debt-resolved.md](history/debt-resolved.md) | 47 项技术债务与坏味道治理归档（全部闭环） |
 | [history/changelog-legacy.md](history/changelog-legacy.md) | v1 – v3.x 逐次更新记录归档（不再维护） |
 | [history/multi-tenant-phase1.md](history/multi-tenant-phase1.md) | 多租户 Phase 1 实施记录（scope 分层、registry/CLI、运行时隔离、配额与测试） |
+| [history/multi-tenant-phase2.md](history/multi-tenant-phase2.md) | 多租户 Phase 2 实施记录（`/manage` 会话与自助表单、预览、审计备份与测试） |
 
 ## 约定
 
