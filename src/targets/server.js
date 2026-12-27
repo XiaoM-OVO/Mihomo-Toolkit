@@ -32,8 +32,10 @@ const {
   resolveProfilesDir,
   loadRegistry,
   parseProfileConfigContent,
-  hashToken
+  hashToken,
+  getFileSignature
 } = require('../config/profiles');
+const { handleManageRequest } = require('./manage');
 const { normalizeSubDomains, normalizeProxyRules, isTrustedProxy, maskIpForLog } = require('../infra/ip');
 const { renderDelivery } = require('../strategy/delivery-overlay');
 const { chineseConvert } = require('../core/chinese-sync');
@@ -300,24 +302,25 @@ function loadInitialProfileConfigState(ctx, runtime) {
   if (!fs.existsSync(runtime.configPath)) {
     const err = new Error(`profile 配置文件不存在：${runtime.configPath}`);
     ctx.serverLogger.error(`❌ profile「${runtime.id}」配置不存在，已拒绝加载：${err.message}`);
-    return { localConfig: {}, lastConfigMtime: 0, loadError: err, reloadFlight: null };
+    return { localConfig: {}, lastConfigMtime: 0, lastConfigSignature: null, loadError: err, reloadFlight: null };
   }
   let stat;
   try {
     stat = fs.statSync(runtime.configPath);
   } catch (err) {
     ctx.serverLogger.error(`❌ profile「${runtime.id}」配置无法读取：${err.message}`);
-    return { localConfig: {}, lastConfigMtime: 0, loadError: err, reloadFlight: null };
+    return { localConfig: {}, lastConfigMtime: 0, lastConfigSignature: null, loadError: err, reloadFlight: null };
   }
+  const signature = getFileSignature(stat);
   try {
     const raw = fs.readFileSync(runtime.configPath, 'utf-8');
     const localConfig = parseProfileConfigContent(raw, {
       maxSubscriptions: effectiveProfileMaxSubscriptions(ctx, runtime)
     });
-    return { localConfig, lastConfigMtime: stat.mtimeMs, loadError: null, reloadFlight: null };
+    return { localConfig, lastConfigMtime: stat.mtimeMs, lastConfigSignature: signature, loadError: null, reloadFlight: null };
   } catch (err) {
     ctx.serverLogger.error(`❌ profile「${runtime.id}」配置无效，已拒绝加载：${err.message}`);
-    return { localConfig: {}, lastConfigMtime: stat.mtimeMs, loadError: err, reloadFlight: null };
+    return { localConfig: {}, lastConfigMtime: stat.mtimeMs, lastConfigSignature: signature, loadError: err, reloadFlight: null };
   }
 }
 
@@ -329,6 +332,7 @@ function buildRegistryProfileRuntime(ctx, entry) {
     existing.role = entry.role;
     existing.disabled = entry.disabled;
     existing.limits = { ...entry.limits };
+    existing.tokenHash = entry.tokenHash;
     return existing;
   }
   const runtime = createProfileRuntime({
@@ -338,11 +342,12 @@ function buildRegistryProfileRuntime(ctx, entry) {
     disabled: entry.disabled,
     profileMode: true,
     configPath: entry.configPath,
-    configState: { localConfig: {}, lastConfigMtime: 0, loadError: null, reloadFlight: null },
+    configState: { localConfig: {}, lastConfigMtime: 0, lastConfigSignature: null, loadError: null, reloadFlight: null },
     buildHealth: createBuildHealthSnapshot(),
     lastRefreshTimes: new Map(),
     limits: { ...entry.limits }
   });
+  runtime.tokenHash = entry.tokenHash;
   runtime.configState = loadInitialProfileConfigState(ctx, runtime);
   return runtime;
 }
@@ -365,6 +370,11 @@ function applyRegistryState(ctx, loaded) {
   ctx.tokenIndex = nextTokenIndex;
   ctx.registry.dir = loaded.profilesDir;
   ctx.registry.appliedMtime = loaded.mtimeMs;
+  try {
+    ctx.registry.appliedSignature = getFileSignature(fs.statSync(ctx.registry.path));
+  } catch (_) {
+    ctx.registry.appliedSignature = null;
+  }
 }
 
 /**
@@ -384,18 +394,25 @@ function reloadRegistryIfChanged(ctx) {
     }
     return;
   }
-  if (stat.mtimeMs === ctx.registry.appliedMtime) return;
+  const signature = getFileSignature(stat);
+  if (
+    ctx.registry.appliedSignature !== undefined && ctx.registry.appliedSignature !== null
+      ? signature === ctx.registry.appliedSignature
+      : stat.mtimeMs === ctx.registry.appliedMtime
+  ) return;
   try {
     const loaded = loadRegistry(ctx.registry.dir);
     if (!loaded.exists) {
       ctx.serverLogger.error('❌ registry 文件被移动或删除（保留上一份有效登记表）');
       ctx.registry.appliedMtime = stat.mtimeMs;
+      ctx.registry.appliedSignature = signature;
       return;
     }
     applyRegistryState(ctx, loaded);
     ctx.serverLogger.info(`🔄 账号登记表已热重载（${ctx.profiles.size} 个 profile）`);
   } catch (err) {
     ctx.registry.appliedMtime = stat.mtimeMs;
+    ctx.registry.appliedSignature = signature;
     ctx.serverLogger.error(`❌ 账号登记表热重载失败（保留上一份有效登记表）：${err.message}`);
   }
 }
@@ -575,7 +592,12 @@ async function getOrReloadProfileConfig(ctx, runtime) {
   } catch {
     return configState.localConfig;
   }
-  if (stat.mtimeMs === configState.lastConfigMtime) {
+  const currentSignature = getFileSignature(stat);
+  if (
+    configState.lastConfigSignature !== undefined && configState.lastConfigSignature !== null
+      ? currentSignature === configState.lastConfigSignature
+      : stat.mtimeMs === configState.lastConfigMtime
+  ) {
     return configState.localConfig;
   }
   if (configState.reloadFlight) {
@@ -601,6 +623,7 @@ async function getOrReloadProfileConfig(ctx, runtime) {
         });
         configState.localConfig = parsed;
         configState.lastConfigMtime = statNow.mtimeMs;
+        configState.lastConfigSignature = getFileSignature(statNow);
         configState.loadError = null;
         ctx.serverLogger.info(`🔄 profile「${runtime.id}」配置变动，已平滑重载`);
         return configState.localConfig;
@@ -614,6 +637,7 @@ async function getOrReloadProfileConfig(ctx, runtime) {
     try {
       const fallbackStat = await fs.promises.stat(configPath);
       configState.lastConfigMtime = fallbackStat.mtimeMs;
+      configState.lastConfigSignature = getFileSignature(fallbackStat);
     } catch (_) {}
     ctx.serverLogger.error(`❌ profile「${runtime.id}」配置热重载失败（保留上一份有效配置）：${lastErr?.message || lastErr}`);
     return configState.localConfig;
@@ -1583,13 +1607,20 @@ async function handleSubscriptionRequest(ctx, req, res, reqUrl) {
 function createRequestHandler(ctx) {
   return async (req, res) => {
     const reqUrl = new URL(req.url, `http://localhost:${ctx.port}`);
+    const pathname = reqUrl.pathname;
 
-    if (reqUrl.pathname === '/healthz' || reqUrl.pathname === '/ping') {
+    if (pathname === '/manage' || pathname.startsWith('/manage/')) {
+      if (ctx.registry && ctx.registry.enabled) reloadRegistryIfChanged(ctx);
+      await handleManageRequest(ctx, req, res, reqUrl);
+      return;
+    }
+
+    if (pathname === '/healthz' || pathname === '/ping') {
       handleHealthCheck(ctx, req, res, reqUrl);
       return;
     }
 
-    if (reqUrl.pathname === '/sub' || reqUrl.pathname === '/') {
+    if (pathname === '/sub' || pathname === '/') {
       await handleSubscriptionRequest(ctx, req, res, reqUrl);
       return;
     }
@@ -1898,11 +1929,19 @@ function startServer(options = {}) {
     legacyProfile,
     profiles: new Map(),
     tokenIndex: new Map(),
+    // /manage 会话与限速/临界区运行态（仅 registry 启用时可访问）
+    sessions: new Map(),
+    manageRuntime: {
+      loginFailures: new Map(),
+      writeBuckets: new Map(),
+      profileLocks: new Map()
+    },
     registry: {
       enabled: initialRegistry.exists,
       dir: profilesDir,
       path: path.join(profilesDir, 'registry.yaml'),
       appliedMtime: 0,
+      appliedSignature: null,
       missingLogged: false
     },
     overloadAuditGate: createRepeatGate(50)

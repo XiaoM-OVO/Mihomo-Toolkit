@@ -30,6 +30,7 @@ Mihomo-Toolkit 是一个面向 Mihomo (Clash.Meta) 的代理节点清洗、重�
 │ 1. Targets (宿主入口层)                                │
 │    • CLI (src/targets/cli.js)                          │
 │    • HTTP Server (src/targets/server.js)               │
+│    • /manage 自助管理面 (src/targets/manage.js)        │
 └───────────────────────────┬────────────────────────────┘
                             │ 驱动调用
 ┌───────────────────────────▼────────────────────────────┐
@@ -105,8 +106,13 @@ src/
 │   ├── cli.js                    # 命令行工具适配器 (mihomo-toolkit)
 │   ├── list.js                   # `list` 子命令：只读反射可引用组 / 预设 / 宏 / 池 / 服务
 │   ├── explain.js                # `--explain` 激活摘要渲染（人类可读 + JSON 契约）
-│   ├── user.js                   # 多租户账号管理子命令：registry / token 生命周期与 profile 配置生成
-│   └── server.js                 # 常驻 HTTP 订阅服务 (/sub, /healthz, Token鉴权, 多租户运行时隔离)
+│   ├── user.js                   # 多租户账号管理子命令：registry / token 生命周期、profile 配置生成与审计
+│   ├── manage.js                 # `/manage` 自助管理面：会话/CSRF、字段 patch 保存、预览、健康、审计与备份
+│   ├── manage-static/            # `/manage` 静态前端（零构建、无内联脚本/样式）
+│   │   ├── index.html            # 登录页与基础设置 / 高级清洗 / 运行状态三页签外壳
+│   │   ├── app.js                # 原生 DOM 表单逻辑：订阅清单、分流预设、清洗开关、dirty patch 与预览
+│   │   └── app.css               # 响应式样式表
+│   └── server.js                 # 常驻 HTTP 订阅服务 (/sub, /healthz, /manage 挂载, 多租户运行时隔离)
 │
 ├── 2. pipeline/                  # 🚀 Layer 2: 交付流水线编排调度层 (与交付形态 1:1 映射)
 │   ├── engine.js                 # 全流程总调度引擎 (生命周期早退与 Checkpoint 截断)

@@ -263,6 +263,79 @@ class ProfileCache {
     return true;
   }
 
+  /**
+   * 非变更读取缓存条目（用于 /manage 预览的已保存配置快照摘要）：
+   * 不累加 hits/misses、不更新 LRU 顺序、不删除过期条目。
+   * 只需查看存在性、新鲜度和基础元数据；不应用于请求交付路径。
+   *
+   * @param {string} key
+   * @param {object} durations
+   * @param {number} durations.freshTtlMs 新鲜期 (毫秒)
+   * @param {number} durations.staleMaxAgeMs 最大可用总寿命 (毫秒)
+   * @returns {{ found: boolean, status: 'fresh' | 'stale' | 'expired' | 'miss', result: any, remainingSec: number, entryCreatedAt: number, generation: number, degraded: boolean, failedTags: string[], staleTags: string[], usableSubCount: number }}
+   */
+  peek(key, durations = {}) {
+    const empty = {
+      found: false,
+      status: 'miss',
+      result: null,
+      remainingSec: 0,
+      entryCreatedAt: 0,
+      generation: 0,
+      degraded: false,
+      failedTags: [],
+      staleTags: [],
+      usableSubCount: 0
+    };
+    if (!key || !this.cacheMap.has(key)) return empty;
+
+    const entry = this.cacheMap.get(key);
+    const now = Date.now();
+    const totalAgeMs = now - entry.timestamp;
+    const { freshTtlMs = 300000, staleMaxAgeMs = 86400000 } = durations;
+    const meta = entry.meta || {};
+    const degraded = meta.degraded === true;
+    const effectiveFreshTtlMs = degraded ? Math.min(freshTtlMs, DEGRADED_FRESH_TTL_MS) : freshTtlMs;
+    const validUntil = Number.isFinite(meta.validUntil) && meta.validUntil > 0 ? meta.validUntil : 0;
+    const effectiveDeadline = validUntil > 0
+      ? Math.min(entry.timestamp + staleMaxAgeMs, validUntil)
+      : entry.timestamp + staleMaxAgeMs;
+    const metaView = {
+      entryCreatedAt: entry.timestamp,
+      generation: entry.generation,
+      degraded,
+      failedTags: Array.isArray(meta.failedTags) ? meta.failedTags : [],
+      staleTags: Array.isArray(meta.staleTags) ? meta.staleTags : [],
+      usableSubCount: Number.isFinite(meta.usableSubCount) ? meta.usableSubCount : 0
+    };
+
+    if (now > effectiveDeadline) {
+      return {
+        found: true,
+        status: 'expired',
+        result: null,
+        remainingSec: 0,
+        ...metaView
+      };
+    }
+    if (effectiveFreshTtlMs > 0 && totalAgeMs <= effectiveFreshTtlMs) {
+      return {
+        found: true,
+        status: 'fresh',
+        result: entry.result,
+        remainingSec: Math.max(0, Math.round((effectiveFreshTtlMs - totalAgeMs) / 1000)),
+        ...metaView
+      };
+    }
+    return {
+      found: true,
+      status: 'stale',
+      result: entry.result,
+      remainingSec: Math.max(0, Math.round((effectiveDeadline - now) / 1000)),
+      ...metaView
+    };
+  }
+
   has(key) {
     return this.cacheMap.has(key);
   }

@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>订阅管理</title>
+  <link rel="stylesheet" href="/manage/static/app.css">
+  <script src="/manage/static/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
+
+  <main id="main" class="page">
+    <section id="login-view" class="login-view hidden" aria-labelledby="login-title">
+      <div class="card login-card">
+        <h1 id="login-title">登录订阅管理</h1>
+        <p class="muted">请输入管理员提供的访问令牌（仅本次会话有效，不会保存在浏览器本地存储中）。</p>
+        <form id="login-form" novalidate>
+          <div class="field">
+            <label for="login-token">访问令牌</label>
+            <input id="login-token" name="token" type="password" autocomplete="current-password" required spellcheck="false">
+          </div>
+          <div id="login-error" class="alert alert-error hidden" role="alert"></div>
+          <button id="login-submit" class="btn btn-primary" type="submit">登录</button>
+        </form>
+      </div>
+    </section>
+
+    <section id="app-view" class="app-view hidden">
+      <header class="topbar">
+        <div>
+          <h1>我的订阅配置</h1>
+          <p id="profile-summary" class="muted"></p>
+        </div>
+        <button id="logout-btn" class="btn" type="button">退出登录</button>
+      </header>
+
+      <div id="banner" class="alert hidden" role="status" aria-live="polite"></div>
+
+      <nav class="tabs" role="tablist" aria-label="配置分区">
+        <button id="tab-basic" class="tab is-active" type="button" role="tab" aria-selected="true" aria-controls="panel-basic">基础设置</button>
+        <button id="tab-advanced" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-advanced">高级清洗</button>
+        <button id="tab-health" class="tab" type="button" role="tab" aria-selected="false" aria-controls="panel-health">运行状态</button>
+      </nav>
+
+      <div id="panel-basic" role="tabpanel" aria-labelledby="tab-basic">
+        <section class="card" aria-labelledby="subscriptions-title">
+          <div class="section-head">
+            <h2 id="subscriptions-title">订阅源</h2>
+            <label class="reveal-toggle" for="reveal-toggle">
+              <input id="reveal-toggle" type="checkbox">
+              <span>显示真实订阅链接（仅当前会话）</span>
+            </label>
+          </div>
+          <p id="subscriptions-hint" class="muted"></p>
+          <div id="subscriptions-list" class="stack"></div>
+          <div class="section-actions">
+            <button id="add-subscription" class="btn" type="button">新增订阅</button>
+          </div>
+        </section>
+
+        <section class="card" aria-labelledby="presets-title">
+          <div class="section-head">
+            <h2 id="presets-title">分流策略预设</h2>
+            <button id="reset-presets" class="btn btn-small" type="button">全部恢复默认</button>
+          </div>
+          <p class="muted">按需开启或关闭各类分流规则；关闭后对应规则会走兜底策略。</p>
+          <div id="routing-presets" class="preset-grid"></div>
+        </section>
+      </div>
+
+      <div id="panel-advanced" class="hidden" role="tabpanel" aria-labelledby="tab-advanced">
+        <section class="card" aria-labelledby="advanced-title">
+          <div class="section-head">
+            <h2 id="advanced-title">节点清洗与重命名</h2>
+          </div>
+          <p class="muted">这些选项会影响节点名称和排序；不修改时保持配置文件中的原值或默认值。</p>
+          <div id="advanced-fields" class="stack"></div>
+        </section>
+      </div>
+
+      <div id="panel-health" class="hidden" role="tabpanel" aria-labelledby="tab-health">
+        <section class="card" aria-labelledby="health-title">
+          <div class="section-head">
+            <h2 id="health-title">最近运行状态</h2>
+            <button id="refresh-health" class="btn btn-small" type="button">刷新状态</button>
+          </div>
+          <div id="health-content" class="stack"></div>
+        </section>
+      </div>
+
+      <section class="card actions-card" aria-label="保存与预览">
+        <div id="dirty-indicator" class="muted" aria-live="polite">没有未保存的修改</div>
+        <div class="actions">
+          <button id="reload-btn" class="btn" type="button">重新加载</button>
+          <button id="preview-btn" class="btn" type="button">校验预览</button>
+          <button id="save-btn" class="btn btn-primary" type="button">保存修改</button>
+        </div>
+      </section>
+
+      <section id="preview-card" class="card hidden" aria-labelledby="preview-title">
+        <div class="section-head">
+          <h2 id="preview-title">校验预览结果</h2>
+          <button id="close-preview" class="btn btn-small" type="button">关闭</button>
+        </div>
+        <div id="preview-content" class="stack"></div>
+      </section>
+    </section>
+  </main>
+</body>
+</html>

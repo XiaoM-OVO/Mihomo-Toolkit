@@ -131,13 +131,13 @@ overwriteTun: true               # 注入 TUN 虚拟网卡配置
 
 ## 🔐 安全模型
 
-本工具遵循「最小特权」原则，将本地配置（可信）与订阅源、远程 `?config=`（不可信）分级管控：交付契约白名单、控制面净化与资产闭包、DNS 净化与 INV 不变式自检、SSRF 纵深拦截。完整信任分级与五大防护机制见 **[安全模型手册](docs/security.md)**，威胁模型推演见 [ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+本工具遵循「最小特权」原则，将本地配置（可信）与订阅源、远程 `?config=`（不可信）分级管控：交付契约白名单、控制面净化与资产闭包、DNS 净化与 INV 不变式自检、SSRF 纵深拦截、多租户隔离与 `/manage` 会话脱敏。完整信任分级与防护机制见 **[安全模型手册](docs/security.md)**，威胁模型推演见 [ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 ---
 
 ## 🏗️ 架构与演进
 
-采用洋葱分层（自顶向下）：`src/targets/` → `src/pipeline/` → `src/strategy/` → `src/core/` → `src/io/` → `src/config/` → `src/data/` → `src/infra/`。高频纯计算与底层 I/O 副作用严格隔离，全仓 113 个源文件的物理映射、调用拓扑与算法机理见 [ARCHITECTURE.md](docs/ARCHITECTURE.md)；里程碑与后续规划见 [ROADMAP.md](docs/ROADMAP.md)，历史决策与实施记录见 [docs/ 索引](docs/README.md)。
+采用洋葱分层（自顶向下）：`src/targets/` → `src/pipeline/` → `src/strategy/` → `src/core/` → `src/io/` → `src/config/` → `src/data/` → `src/infra/`。高频纯计算与底层 I/O 副作用严格隔离，全仓 115 个源文件的物理映射、调用拓扑与算法机理见 [ARCHITECTURE.md](docs/ARCHITECTURE.md)；里程碑与后续规划见 [ROADMAP.md](docs/ROADMAP.md)，历史决策与实施记录见 [docs/ 索引](docs/README.md)。
 
 ```mermaid
 flowchart LR
