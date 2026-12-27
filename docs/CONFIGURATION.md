@@ -11,6 +11,7 @@
 - [一、配置体系与核心设计哲学](#一配置体系与核心设计哲学)
   - [1.1 扁平化声明与零心智负担](#11-扁平化声明与零心智负担)
   - [1.2 信任分级边界 (Trust Boundary)](#12-信任分级边界-trust-boundary)
+  - [1.2.1 字段归属层 (`scope`) 与多租户](#121-字段归属层-scope-与多租户)
   - [1.3 合并语义：覆盖 (Override) 与基线追加 (Additive)](#13-合并语义覆盖-override-与基线追加-additive)
   - [1.4 通用配置片段挂载 (include)](#14-通用配置片段挂载-include)
 - [二、焦点破译：消除“谜语人”参数](#二焦点破译消除谜语人参数)
@@ -88,6 +89,14 @@ subscriptions → 清洗/重命名 → groups（组怎么长）+ pools（可选�
 | **任意来源** | `trust: 'any'` | 本地配置与远程 `?config=` 均有权修改，属于纯粹的展示与节点清洗偏好。 | `logLevel`, `trafficDirection`, `renameTemplate`, `enableDedupe` 等 |
 
 > `routing` 属于**可信本地**：远程配置能改写分流表，等于让一条分享链接决定「哪些流量走代理、哪些直连」，属于出口劫持，必须由本机配置决定。同理，远程配置里的图标类字段（`groupIcons`、`iconRepo*`、`customServices.*.icon`）只接受 `https` 公网地址——图标由客户端加载配置时请求，指向内网就是客户端侧的内网探测通道。
+
+#### 1.2.1 字段归属层 (`scope`) 与多租户
+
+自 v4 多租户 Phase 1 起，`field-registry.js` 为每个字段额外声明 `scope`（与 `trust` 独立），用于区分「服务端级字段」与「用户 profile 可编辑字段」。字段字典的各表在「信任」列之后同步列出「归属」列（`server` / `profile`）：
+
+- **`scope: 'server'`（27 项）**：仅管理员可在根 `config.yaml` / 环境变量声明，用户 profile 配置中出现即 fail-closed 拒绝。包括 `include`、`servicesConfigFile`、`logLevel`、`output`、`redactLevel`、`security`、`authToken`、`maxConcurrentBuilds`、`refreshCooldown`、`autoRefreshInterval`、`enableWarmup`、`enableUrlParams`、`fetchProxyPort`、`fetchProxyStrategy`、`hosts`、`nameserverPolicy`、`trustedHostDomains`、`allowInternalHosts`、`allowedHosts`、`trustedProxies` 以及全部 `dns*` 字段（`dnsListen`、`dnsAllowNonLoopback`、`dnsDefault`、`dnsDirect`、`dnsProxy`、`dnsServer`、`dnsNodePolicyFold`）。
+- **`scope: 'profile'`（92 项）**：其余业务字段，如 `subscriptions`、`routing`、`groups`、`pools`、`exemptGroups`、`customRuleProviders`、`customServices`、节点清洗/重命名/图标/裂变/进程名单/测速/内核覆写类参数；用户可经管理接口（Phase 2 `/manage`）编辑自己 profile 的这部分字段，但 `subscriptions` 只接受 `http(s)://` URL 或白名单内联节点 URI，拒绝本地路径与 `file://`。
+- **未知字段默认拒绝**；未配置 registry 时不启用多租户校验，现有单 token 行为与产物保持不变。
 
 ### 1.3 合并语义：覆盖 (Override) 与基线追加 (Additive)
 
@@ -545,18 +554,24 @@ servicesConfigFile: "./services.config.yaml"
 
 ### 1. 基础全局配置
 
-| 参数名 | 类型 | 默认值 | 信任 | 合并 | 功能说明与设计意图 |
-| :--- | :--- | :--- | :---: | :---: | :--- |
-| `enablePipeline` | `boolean` | `true` | `any` | `override` | **流水线总控**：设为 `false` 则跳过所有策略拓扑组建、规则集编排与内核优化，仅交付清洗后的节点。 |
-| `logLevel` | `string` | `'info'` | `any` | `override` | **日志输出级别**：可选 `silent` \| `error` \| `warn` \| `info` \| `debug`。日常使用建议 `info`。 |
-| `osType` | `string` | `'windows'` | `any` | `override` | **目标运行环境**：可选 `windows` \| `mac` \| `linux` \| `all` \| `none`。用于匹配特定操作系统的进程分流名单；`none` 不注入任何进程规则（服务器按客户端 UA 下发移动端变体时内部使用）。 |
-| `uaVariantPatterns` | `object` | 内置表（见下） | `any` | `override` | **服务器 UA 变体匹配表**（仅 server 模式生效）：UA 命中 `ios` / `android` 变体即以 `osType=none` 下发（剥除进程规则）。键级覆写内置默认表，条目为小写不敏感子串；识别失败一律回落配置默认变体（fail-closed）。内置表：`ios: [Stash/, Shadowrocket/, SFI/, Loon/, Surge iOS/]`、`android: [ClashMetaForAndroid, SFA/, NekoBox]`。 |
-| `trafficDirection` | `string` | `'split'` | `any` | `override` | **流量方向**：`split` 国内直连 / 海外代理（默认）；`return` 回国（国内代理 / 海外直连）。只影响 DNS 上游、QUIC 拦截目标与 WebRTC 分支；规则的国内 / 海外走向由 `routing` 决定。 |
-| `defaultProxyMode` | `string` | `'auto'` | `any` | `override` | **默认代理行为**：可选 `auto` (自动测速) \| `manual` (手动选择) \| `fallback` (故障转移) \| `direct` \| `reject`。 |
-| `enableIPv6` | `boolean` | `false` | `any` | `override` | **全局 IPv6 开关**：控制 TUN、DNS 及路由规则的 IPv6 通道；为 `false` 时同时剔除 server 为 IPv6 字面量的纯 IPv6 节点。为 `true` 时生成「IPv6控制台」出口开关组（默认跟随漏网之鱼，可切 `REJECT` / `DIRECT`）。本机无公网物理 IPv6 时请保持 `false`。 |
-| `showFeatureIcon` | `boolean` | `true` | `any` | `override` | **节点特征图符**：是否在重命名后的节点末尾追加特征标识（如 🚀 4K 🏠 等）。 |
-| `include` | `string[]` | `[]` | `local` | `override` | **通用配置片段挂载**：引入外部 yaml/json 片段，主配置优先，数组并集去重，支持递归 include。 |
-| `servicesConfigFile` | `string` | `''` | `local` | `override` | **外部服务扩展文件**：挂载外部 `.js`、`.yaml` 或 `.json` 自定义服务编目文件。 |
+| 参数名 | 类型 | 默认值 | 信任 | 归属 | 合并 | 功能说明与设计意图 |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
+| `enablePipeline` | `boolean` | `true` | `any` | `profile` | `override` | **流水线总控**：设为 `false` 则跳过所有策略拓扑组建、规则集编排与内核优化，仅交付清洗后的节点。 |
+| `logLevel` | `string` | `'info'` | `any` | `server` | `override` | **日志输出级别**：可选 `silent` \| `error` \| `warn` \| `info` \| `debug`。日常使用建议 `info`。 |
+| `osType` | `string` | `'windows'` | `any` | `profile` | `override` | **目标运行环境**：可选 `windows` \| `mac` \| `linux` \| `all` \| `none`。用于匹配特定操作系统的进程分流名单；`none` 不注入任何进程规则（服务器按客户端 UA 下发移动端变体时内部使用）。 |
+| `uaVariantPatterns` | `object` | 内置表（见下） | `any` | `profile` | `override` | **服务器 UA 变体匹配表**（仅 server 模式生效）：UA 命中 `ios` / `android` 变体即以 `osType=none` 下发（剥除进程规则）。键级覆写内置默认表，条目为小写不敏感子串；识别失败一律回落配置默认变体（fail-closed）。内置表：`ios: [Stash/, Shadowrocket/, SFI/, Loon/, Surge iOS/]`、`android: [ClashMetaForAndroid, SFA/, NekoBox]`。 |
+| `trafficDirection` | `string` | `'split'` | `any` | `profile` | `override` | **流量方向**：`split` 国内直连 / 海外代理（默认）；`return` 回国（国内代理 / 海外直连）。只影响 DNS 上游、QUIC 拦截目标与 WebRTC 分支；规则的国内 / 海外走向由 `routing` 决定。 |
+| `defaultProxyMode` | `string` | `'auto'` | `any` | `profile` | `override` | **默认代理行为**：可选 `auto` (自动测速) \| `manual` (手动选择) \| `fallback` (故障转移) \| `direct` \| `reject`。 |
+| `enableIPv6` | `boolean` | `false` | `any` | `profile` | `override` | **全局 IPv6 开关**：控制 TUN、DNS 及路由规则的 IPv6 通道；为 `false` 时同时剔除 server 为 IPv6 字面量的纯 IPv6 节点。为 `true` 时生成「IPv6控制台」出口开关组（默认跟随漏网之鱼，可切 `REJECT` / `DIRECT`）。本机无公网物理 IPv6 时请保持 `false`。 |
+| `showFeatureIcon` | `boolean` | `true` | `any` | `profile` | `override` | **节点特征图符**：是否在重命名后的节点末尾追加特征标识（如 🚀 4K 🏠 等）。 |
+| `include` | `string[]` | `[]` | `local` | `server` | `override` | **通用配置片段挂载**：引入外部 yaml/json 片段，主配置优先，数组并集去重，支持递归 include。 |
+| `servicesConfigFile` | `string` | `''` | `local` | `server` | `override` | **外部服务扩展文件**：挂载外部 `.js`、`.yaml` 或 `.json` 自定义服务编目文件。 |
+| `authToken` | `string` | `''` | `local` | `server` | `override` | **常驻服务访问鉴权令牌**：`?token=` 或 `Authorization: Bearer`；环境变量 `AUTH_TOKEN` 优先级更高。多租户模式下映射为隐藏 legacy admin。 |
+| `maxConcurrentBuilds` | `number` | `8`（代码兜底） | `local` | `server` | `override` | **全局并发构建上限**：超出返回 503；多租户模式下同时受每 profile `limits.maxConcurrentBuilds`（默认 2）独立约束。 |
+| `refreshCooldown` | `number` | `15`（代码兜底） | `local` | `server` | `override` | **`?refresh=1` 强制刷新冷却秒数**：`0` 关闭；多租户模式按 profile 隔离。 |
+| `autoRefreshInterval` | `number` | `3600`（代码兜底） | `local` | `server` | `override` | **后台自动拉取与预热周期秒数**：`0` 关闭；多租户模式由单调度器按 profile 扫描。 |
+| `enableWarmup` | `boolean` | `true`（代码兜底） | `local` | `server` | `override` | **启动/周期预热**：开启时后台预热订阅并刷新缓存。 |
+| `enableUrlParams` | `boolean` | `true`（代码兜底） | `local` | `server` | `override` | **是否允许 `?url=` / `?config=` 动态传参**：非回环监听且未鉴权时仍 fail-closed；多租户模式下普通 profile 即使开启也不可使用参数化入口。 |
 
 > 💡 **日志格式约定**：时间戳统一为带本地时区偏移的 ISO 8601（如 `2026-11-30T13:01:22+08:00`），跨天可排序、可被 Loki / ELK 直接解析；服务端例行 INFO 请求日志中的客户端 IP 已脱敏（IPv4 抹末段、IPv6 抹后 64 位），完整地址仅出现在 `debug` 级与鉴权拒绝 / 过载等安全事件日志中，兼顾隐私与溯源。订阅源汇总在 INFO 级收敛为一行分类摘要（含聚合节点总数与回源 / 快照 / 降级 / 失败等计数），仅失败、降级与节点数变化源逐条展开（变化源标注「较上次 ±N」，基线为进程内上一轮构建，重启后首轮不输出增减）；各源节点数、过滤 / 合成 / 剥离等完整明细保留在 `debug`。
 
@@ -580,50 +595,50 @@ uaVariantPatterns:
 
 ### 2. 节点清洗与处理
 
-| 参数名 | 类型 | 默认值 | 信任 | 合并 | 功能说明与设计意图 |
-| :--- | :--- | :--- | :---: | :---: | :--- |
-| `enableDedupe` | `boolean` | `false` | `any` | `override` | **节点指纹去重**：对比节点底层物理属性（server + port + uuid/cipher），剔除完全重复的注水节点。 |
-| `enableNodeSort` | `boolean` | `false` | `any` | `override` | **节点多维智能排序**：依序按「大区 ➔ 隔离分桶 ➔ 线路质量 ➔ 倍率升序」进行稳定排布。 |
-| `assetClosure` | `string` | `'standard'` | `any` | `override` | **节点专属 DNS 依赖继承闭包**：`standard` (按需继承) \| `strict` (仅白名单) \| `off` (零继承)。 |
-| `assetDomainAllowlist`| `string[]` | `[]` | `local` | `override` | `assetClosure: strict` 模式下唯一允许被继承 DNS 依赖的域名白名单列表。 |
-| `enableDashboard` | `boolean` | `true` | `any` | `override` | **订阅信息虚拟看板**：生成高颜值独立策略组展示套餐剩余流量、到期日与重置倒计时。 |
-| `removeInfoNodes` | `boolean` | `true` | `any` | `override` | **过滤原生说明伪节点**：自动拦截机场自带的“剩余流量/官网地址”等假节点，避免污染节点池。 |
-| `renameTemplate` | `string` | 见下方说明 | `any` | `override` | **节点重命名模板**：默认 `[{airport}] {icon} {region} {index} {features} \| {in} {city} {line} {multi} {ip_stack} · {transport}`。 |
-| `renameSeparators` | `string[]` | `['\|', '-', ...]` | `any` | `override` | 节点格式化后，自动清理两端及冗余连续悬空的分隔符号列表。 |
-| `whitelistKeywords` | `string[]` | `[]` | `any` | `override` | **节点白名单关键词**：命中任一词则强行放行，并跳过垃圾过滤。 |
-| `blockKeywords` | `string[]` | `[]` | `any` | `override` | **节点名称黑名单**：节点名包含即立即丢弃（优先级高于白名单）。 |
-| `blockServers` | `string[]` | `[]` | `any` | `override` | **节点服务器黑名单**：`server` 地址包含即立即丢弃（优先级高于白名单）。 |
-| `specialNodeRules` | `object[]` | `[]` | `any` | `override` | **自定义特殊重命名规则**：`[{ reg: '正则/关键字', targetName: '替换名' }]`。 |
-| `indexPrefixMap` | `object` | `{}` | `any` | `override` | **序号前缀映射表**：指定各订阅的序号前缀字母（如 `{ '机场A': 'A' }` ➔ `A01`）。 |
-| `enableNodeRename` | `boolean` | `true` | `any` | `override` | **重命名开关**：设为 `false` 可完全原样保留订阅原有节点名称，但底层地区识别照常生效。 |
-| `strictRegionMatch`| `boolean` | `false` | `any` | `override` | **地区识别严格度**：`true` 为严格官方标准字典，`false` 允许国旗 Emoji 与启发式捕获。 |
-| `keepUnknownNodes` | `boolean` | `false` | `any` | `override` | **未知地区准入**：`false` 丢弃无法识别地区的节点（白名单/特殊节点除外），`true` 保留到未知地区兜底组。 |
-| `adTextThreshold` | `number` | `6` | `any` | `override` | **纯文本广告拦截阈值**：节点名无数字且无任何网络线路特征时，字符长度超过此值判定为广告丢弃。 |
-| `lowMultiThreshold`| `number` | `0.99` | `any` | `override` | **低倍率判定阈值**：倍率 <= 此值时打上 `lowMulti` 标签（进入「`低倍率节点`」池，设为 `0` 关闭）。 |
-| `enableIsolation` | `boolean` | `false` | `any` | `override` | **隔离总开关**：`true` 启用「家宽优选 / 高倍率优选 / 实验节点」三个内置隔离池，成员从地区池剔除；池本身由 `pools` 描述。 |
-| `pools` | `object[]` | `[]` | `local` | `override` | **节点池声明**：`[{ name, match, exclude?, isolate?, hidden?, group?, type? }]`，被 `routing` 引用时物化成同名策略组。 |
-| `highMultiThreshold`| `number` | `2.5` | `any` | `override` | **高倍率判定阈值**：倍率 >= 此值判定为高倍率节点（`enableIsolation` 打开时进入「`🚀 高倍率优选`」池）。 |
-| `nodeIpVersion` | `string` | `''` | `any` | `override` | **节点连接 IP 栈策略**：`""` (原样) \| `dual` (双栈竞速，推荐) \| `ipv6-prefer` \| `ipv4-prefer` \| `ipv6` \| `ipv4`。 |
+| 参数名 | 类型 | 默认值 | 信任 | 归属 | 合并 | 功能说明与设计意图 |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
+| `enableDedupe` | `boolean` | `false` | `any` | `profile` | `override` | **节点指纹去重**：对比节点底层物理属性（server + port + uuid/cipher），剔除完全重复的注水节点。 |
+| `enableNodeSort` | `boolean` | `false` | `any` | `profile` | `override` | **节点多维智能排序**：依序按「大区 ➔ 隔离分桶 ➔ 线路质量 ➔ 倍率升序」进行稳定排布。 |
+| `assetClosure` | `string` | `'standard'` | `any` | `profile` | `override` | **节点专属 DNS 依赖继承闭包**：`standard` (按需继承) \| `strict` (仅白名单) \| `off` (零继承)。 |
+| `assetDomainAllowlist`| `string[]` | `[]` | `local` | `profile` | `override` | `assetClosure: strict` 模式下唯一允许被继承 DNS 依赖的域名白名单列表。 |
+| `enableDashboard` | `boolean` | `true` | `any` | `profile` | `override` | **订阅信息虚拟看板**：生成高颜值独立策略组展示套餐剩余流量、到期日与重置倒计时。 |
+| `removeInfoNodes` | `boolean` | `true` | `any` | `profile` | `override` | **过滤原生说明伪节点**：自动拦截机场自带的“剩余流量/官网地址”等假节点，避免污染节点池。 |
+| `renameTemplate` | `string` | 见下方说明 | `any` | `profile` | `override` | **节点重命名模板**：默认 `[{airport}] {icon} {region} {index} {features} \| {in} {city} {line} {multi} {ip_stack} · {transport}`。 |
+| `renameSeparators` | `string[]` | `['\|', '-', ...]` | `any` | `profile` | `override` | 节点格式化后，自动清理两端及冗余连续悬空的分隔符号列表。 |
+| `whitelistKeywords` | `string[]` | `[]` | `any` | `profile` | `override` | **节点白名单关键词**：命中任一词则强行放行，并跳过垃圾过滤。 |
+| `blockKeywords` | `string[]` | `[]` | `any` | `profile` | `override` | **节点名称黑名单**：节点名包含即立即丢弃（优先级高于白名单）。 |
+| `blockServers` | `string[]` | `[]` | `any` | `profile` | `override` | **节点服务器黑名单**：`server` 地址包含即立即丢弃（优先级高于白名单）。 |
+| `specialNodeRules` | `object[]` | `[]` | `any` | `profile` | `override` | **自定义特殊重命名规则**：`[{ reg: '正则/关键字', targetName: '替换名' }]`。 |
+| `indexPrefixMap` | `object` | `{}` | `any` | `profile` | `override` | **序号前缀映射表**：指定各订阅的序号前缀字母（如 `{ '机场A': 'A' }` ➔ `A01`）。 |
+| `enableNodeRename` | `boolean` | `true` | `any` | `profile` | `override` | **重命名开关**：设为 `false` 可完全原样保留订阅原有节点名称，但底层地区识别照常生效。 |
+| `strictRegionMatch`| `boolean` | `false` | `any` | `profile` | `override` | **地区识别严格度**：`true` 为严格官方标准字典，`false` 允许国旗 Emoji 与启发式捕获。 |
+| `keepUnknownNodes` | `boolean` | `false` | `any` | `profile` | `override` | **未知地区准入**：`false` 丢弃无法识别地区的节点（白名单/特殊节点除外），`true` 保留到未知地区兜底组。 |
+| `adTextThreshold` | `number` | `6` | `any` | `profile` | `override` | **纯文本广告拦截阈值**：节点名无数字且无任何网络线路特征时，字符长度超过此值判定为广告丢弃。 |
+| `lowMultiThreshold`| `number` | `0.99` | `any` | `profile` | `override` | **低倍率判定阈值**：倍率 <= 此值时打上 `lowMulti` 标签（进入「`低倍率节点`」池，设为 `0` 关闭）。 |
+| `enableIsolation` | `boolean` | `false` | `any` | `profile` | `override` | **隔离总开关**：`true` 启用「家宽优选 / 高倍率优选 / 实验节点」三个内置隔离池，成员从地区池剔除；池本身由 `pools` 描述。 |
+| `pools` | `object[]` | `[]` | `local` | `profile` | `override` | **节点池声明**：`[{ name, match, exclude?, isolate?, hidden?, group?, type? }]`，被 `routing` 引用时物化成同名策略组。 |
+| `highMultiThreshold`| `number` | `2.5` | `any` | `profile` | `override` | **高倍率判定阈值**：倍率 >= 此值判定为高倍率节点（`enableIsolation` 打开时进入「`🚀 高倍率优选`」池）。 |
+| `nodeIpVersion` | `string` | `''` | `any` | `profile` | `override` | **节点连接 IP 栈策略**：`""` (原样) \| `dual` (双栈竞速，推荐) \| `ipv6-prefer` \| `ipv4-prefer` \| `ipv6` \| `ipv4`。 |
 
 ---
 
 ### 3. 策略组建组与 UI 面板
 
-| 参数名 | 类型 | 默认值 | 信任 | 合并 | 功能说明与设计意图 |
-| :--- | :--- | :--- | :---: | :---: | :--- |
-| `minorNodeThreshold`| `number` | `3` | `any` | `override` | **小众地区折叠阈值**：某地区节点数少于此值时，自动折叠并入所在大洲策略组（如欧洲、美洲）。 |
-| `coreRegions` | `string[]` | `['cn', 'hk', 'tw', 'jp', 'kr', 'sg', 'us']` | `any` | `override` | **主力免折叠大区清单**：即使节点数低于阈值，也始终保持独立建组的大区代码。 |
-| `regionGroupType` | `string` | `'url-test'` | `any` | `override` | **地区策略组行为类型**：`url-test` (测速优选) \| `select` (手动选择) \| `fallback` (故障转移)。 |
-| `enableRegionHashLB`| `boolean`| `false` | `any` | `override` | **地区哈希负载均衡**：是否为符合条件的地区额外创建一致性哈希负载均衡组。 |
-| `enableRegionRoundRobin`| `boolean`| `false` | `any` | `override` | **地区轮询负载均衡**：为每个低倍率节点 ≥2 的地区创建轮询负载均衡派生组（`🔄 负载均衡-轮询 (地区)`），插入地区组头部与下载策略，下载可定向到特定地区。 |
-| `enableRegionResidential`| `boolean`| `false` | `any` | `override` | **地区家宽组**：为家宽节点 ≥2 的地区派生 `🏠 家宽 (地区)` 隐藏故障转移组并插入家宽优选头部，双层 fallback 自动兜底与归位；仅一个有家宽的地区时自动不派生（需 `enableIsolation: true`）。 |
-| `hideUnknownGroup`| `boolean` | `false` | `any` | `override` | **隐藏未知识别组**：是否在客户端策略组面板中隐藏「🗑️ 未知识别」策略组。 |
-| `groupIconMode` | `string` | `'emoji'` | `any` | `override` | **策略组视觉风格**：`emoji` (默认带Emoji) \| `icon` (仅在线图标纯净名) \| `both` (两者皆有) \| `none` (纯文本零图标)。 |
-| `groupIcons` | `object` | `{}` | `any` | `override` | **策略组图标覆写字典**：自定义策略组对应的 Emoji 或图标文件名/URL。 |
-| `iconRepoOrz` | `string` | jsdelivr 镜像 | `any` | `override` | 在线图标 Orz-3 仓库根地址前缀。 |
-| `iconRepoKoolson` | `string` | jsdelivr 镜像 | `any` | `override` | 在线图标 Koolson 仓库根地址前缀。 |
-| `iconRepoLige47` | `string` | jsdelivr 镜像 | `any` | `override` | 在线图标 lige47 仓库根地址前缀。 |
-| `exemptGroups` | `string[]` | `[]` | `local` | `additive` | **DAG 空组剪枝豁免基线追加**：追加无论节点多空都绝不被剪枝清理的策略组名称（只增不减）。 |
+| 参数名 | 类型 | 默认值 | 信任 | 归属 | 合并 | 功能说明与设计意图 |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
+| `minorNodeThreshold`| `number` | `3` | `any` | `profile` | `override` | **小众地区折叠阈值**：某地区节点数少于此值时，自动折叠并入所在大洲策略组（如欧洲、美洲）。 |
+| `coreRegions` | `string[]` | `['cn', 'hk', 'tw', 'jp', 'kr', 'sg', 'us']` | `any` | `profile` | `override` | **主力免折叠大区清单**：即使节点数低于阈值，也始终保持独立建组的大区代码。 |
+| `regionGroupType` | `string` | `'url-test'` | `any` | `profile` | `override` | **地区策略组行为类型**：`url-test` (测速优选) \| `select` (手动选择) \| `fallback` (故障转移)。 |
+| `enableRegionHashLB`| `boolean`| `false` | `any` | `profile` | `override` | **地区哈希负载均衡**：是否为符合条件的地区额外创建一致性哈希负载均衡组。 |
+| `enableRegionRoundRobin`| `boolean`| `false` | `any` | `profile` | `override` | **地区轮询负载均衡**：为每个低倍率节点 ≥2 的地区创建轮询负载均衡派生组（`🔄 负载均衡-轮询 (地区)`），插入地区组头部与下载策略，下载可定向到特定地区。 |
+| `enableRegionResidential`| `boolean`| `false` | `any` | `profile` | `override` | **地区家宽组**：为家宽节点 ≥2 的地区派生 `🏠 家宽 (地区)` 隐藏故障转移组并插入家宽优选头部，双层 fallback 自动兜底与归位；仅一个有家宽的地区时自动不派生（需 `enableIsolation: true`）。 |
+| `hideUnknownGroup`| `boolean` | `false` | `any` | `profile` | `override` | **隐藏未知识别组**：是否在客户端策略组面板中隐藏「🗑️ 未知识别」策略组。 |
+| `groupIconMode` | `string` | `'emoji'` | `any` | `profile` | `override` | **策略组视觉风格**：`emoji` (默认带Emoji) \| `icon` (仅在线图标纯净名) \| `both` (两者皆有) \| `none` (纯文本零图标)。 |
+| `groupIcons` | `object` | `{}` | `any` | `profile` | `override` | **策略组图标覆写字典**：自定义策略组对应的 Emoji 或图标文件名/URL。 |
+| `iconRepoOrz` | `string` | jsdelivr 镜像 | `any` | `profile` | `override` | 在线图标 Orz-3 仓库根地址前缀。 |
+| `iconRepoKoolson` | `string` | jsdelivr 镜像 | `any` | `profile` | `override` | 在线图标 Koolson 仓库根地址前缀。 |
+| `iconRepoLige47` | `string` | jsdelivr 镜像 | `any` | `profile` | `override` | 在线图标 lige47 仓库根地址前缀。 |
+| `exemptGroups` | `string[]` | `[]` | `local` | `profile` | `additive` | **DAG 空组剪枝豁免基线追加**：追加无论节点多空都绝不被剪枝清理的策略组名称（只增不减）。 |
 
 ---
 
@@ -631,9 +646,9 @@ uaVariantPatterns:
 
 `routing` 是**规则生成的唯一来源**：数组顺序即匹配优先级，前面写什么就先匹配什么。不写这张表时用出厂默认表（`src/data/default-routing.js`），因此「默认值就是配置」——想改默认行为，改表即可，不再有第二套开关。
 
-| 参数名 | 类型 | 默认值 | 信任 | 合并 | 功能说明与设计意图 |
-| :--- | :--- | :--- | :---: | :---: | :--- |
-| `routing` | `object[]` | 出厂默认表（13 条） | `local` | `override` | **分流表**：数组顺序即优先级；条目三选一（`preset` / `service` / `rule`），均可带 `to` 覆写目标、`disabled: true` 跳过、`direction: split\|return` 限定生效方向。远程配置不可修改（见 1.2 信任边界）。 |
+| 参数名 | 类型 | 默认值 | 信任 | 归属 | 合并 | 功能说明与设计意图 |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
+| `routing` | `object[]` | 出厂默认表（13 条） | `local` | `profile` | `override` | **分流表**：数组顺序即优先级；条目三选一（`preset` / `service` / `rule`），均可带 `to` 覆写目标、`disabled: true` 跳过、`direction: split\|return` 限定生效方向。远程配置不可修改（见 1.2 信任边界）。 |
 
 条目形态：
 
@@ -675,11 +690,11 @@ routing:
 
 ### 5. 扩展分流服务
 
-| 参数名 | 类型 | 默认值 | 信任 | 合并 | 功能说明与设计意图 |
-| :--- | :--- | :--- | :---: | :---: | :--- |
-| `customServices` | `object` | `{}` | `any` | `override` | **行内自定义服务定义字典**：新增或覆写具体服务的名称、正则、图标及规则集。新增服务在预设展开时自动并入对应分类，也可用 `{ service: '<键>' }` 单独点名。 |
-| `aiPreferredRegions`| `string[]`| `['us', 'jp', 'tw', 'sg', 'kr', 'eu']` | `any` | `override` | AI 服务策略组默认保底优选的大区排序（无专属节点时依序排布）。 |
-| `residentialNodeGroups`| `object`| `{}` | `any` | `override` | 将家宽节点注入到指定业务策略组的映射表（如 `{ all: ['🤖 ChatGPT'] }），需 `enableIsolation: true`（家宽池启用）。 |
+| 参数名 | 类型 | 默认值 | 信任 | 归属 | 合并 | 功能说明与设计意图 |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
+| `customServices` | `object` | `{}` | `any` | `profile` | `override` | **行内自定义服务定义字典**：新增或覆写具体服务的名称、正则、图标及规则集。新增服务在预设展开时自动并入对应分类，也可用 `{ service: '<键>' }` 单独点名。 |
+| `aiPreferredRegions`| `string[]`| `['us', 'jp', 'tw', 'sg', 'kr', 'eu']` | `any` | `profile` | `override` | AI 服务策略组默认保底优选的大区排序（无专属节点时依序排布）。 |
+| `residentialNodeGroups`| `object`| `{}` | `any` | `profile` | `override` | 将家宽节点注入到指定业务策略组的映射表（如 `{ all: ['🤖 ChatGPT'] }），需 `enableIsolation: true`（家宽池启用）。 |
 
 专项服务（加密货币 / PayPal / WebRTC / QUIC / Telegram）不再有独立开关：要就在表里写 `{ service: 'crypto' }`、`{ preset: 'quic' }` 之类，不要就删掉。
 
@@ -687,30 +702,30 @@ routing:
 
 ### 6. 网络测速与规则集
 
-| 参数名 | 类型 | 默认值 | 信任 | 合并 | 功能说明与设计意图 |
-| :--- | :--- | :--- | :---: | :---: | :--- |
-| `testInterval` | `number` | `300` | `any` | `override` | 策略组自动健康检查与测速的间隔周期（秒）。 |
-| `testTolerance` | `number` | `50` | `any` | `override` | `url-test` 测速切换容差（毫秒）：新节点延迟低于旧节点此数值才切换，防频繁颠簸。 |
-| `useMRS` | `boolean` | `true` | `any` | `override` | **极速二进制规则集**：`true` 使用 Mihomo 原生 `.mrs` 格式（内存减半、启动秒级）；`false` 使用 yaml。 |
-| `testURL` | `string` | Cloudflare 204 | `any` | `override` | 策略组延迟测试的 HTTP 探测地址。 |
-| `ruleProviderCDN` | `string` | jsdelivr 镜像 | `any` | `override` | 规则集下载的 CDN 加速前缀（如 fastly.jsdelivr.net）。 |
+| 参数名 | 类型 | 默认值 | 信任 | 归属 | 合并 | 功能说明与设计意图 |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
+| `testInterval` | `number` | `300` | `any` | `profile` | `override` | 策略组自动健康检查与测速的间隔周期（秒）。 |
+| `testTolerance` | `number` | `50` | `any` | `profile` | `override` | `url-test` 测速切换容差（毫秒）：新节点延迟低于旧节点此数值才切换，防频繁颠簸。 |
+| `useMRS` | `boolean` | `true` | `any` | `profile` | `override` | **极速二进制规则集**：`true` 使用 Mihomo 原生 `.mrs` 格式（内存减半、启动秒级）；`false` 使用 yaml。 |
+| `testURL` | `string` | Cloudflare 204 | `any` | `profile` | `override` | 策略组延迟测试的 HTTP 探测地址。 |
+| `ruleProviderCDN` | `string` | jsdelivr 镜像 | `any` | `profile` | `override` | 规则集下载的 CDN 加速前缀（如 fastly.jsdelivr.net）。 |
 
 ---
 
 ### 7. DNS 与 Hosts 安全面
 
-| 参数名 | 类型 | 默认值 | 信任 | 合并 | 功能说明与设计意图 |
-| :--- | :--- | :--- | :---: | :---: | :--- |
-| `dnsListen` | `string` | `'127.0.0.1:1053'`| `local` | `override` | Mihomo 本地 DNS 监听地址与端口（绑定非回环地址需开启 `dnsAllowNonLoopback`）。 |
-| `dnsAllowNonLoopback`| `boolean`| `false` | `local` | `override` | **安全铁律 INV-8**：是否允许监听非回环地址对外提供开放式 DNS 解析服务。 |
-| `allowPrivateDns` | `boolean` | `false` | `local` | `override` | 是否允许使用内网/私网 IP 作为 DNS 解析器（如企业内部 DNS）。 |
-| `trustedPrivateCidrs`| `string[]`| `[]` | `local` | `override` | 配合 `allowPrivateDns` 显式信任的私网解析器网段（如 `["192.168.1.0/24"]`）。 |
-| `protectedDomains` | `string[]` | `[]` | `local` | `additive` | **受保护域名追加**：在内置 60+ 核心域名（GitHub/PayPal/RootCA 等）基线之外追加禁止被 hosts 覆盖的域名（只增不减）。 |
-| `dnsDefault` | `string[]` | 阿里/腾讯纯IP | `local` | `override` | **基础引导 DNS**：必须为纯 IP 格式，用于解析 DoH 域名破除递归死锁。 |
-| `dnsDirect` | `string[]` | 阿里/腾讯DoH | `local` | `override` | **国内直连域名解析链**：解析国内直连网站的 DoH 列表。 |
-| `dnsProxy` | `string[]` | Google/CF DoH | `local` | `override` | **海外代理域名解析链**：通过代理出口查询的 DoH 列表（防 DNS 污染）。 |
-| `dnsServer` | `string[]` | 阿里/腾讯纯IP | `local` | `override` | **节点服务器域名专用解析器**：直连无死锁解析订阅节点自身的 server 域名。未显式修改时，会把各订阅的 `proxy-server-nameserver` 按「节点域名 → 该订阅专属解析器」映射进内核原生 `proxy-server-nameserver-policy`（仅加密 DNS），通用节点解析器保持出厂纯 IP 默认值，多订阅互不共享；同源同后缀的多个节点域名折叠为一条 `.suffix` 通配键（覆盖任意层级子域、不含裸域，优先取最具体后缀），跨订阅或后缀下存在冲突域名时保留精确键；同名节点域名若对应不同解析器，整个域名不生成映射并回退默认 DNS；显式配置后用户值全局优先。 |
-| `dnsNodePolicyFold` | `boolean` | `true` | `local` | `override` | **节点域名映射通配折叠**：同源同后缀的多个节点域名折叠为一条 `.suffix` 键（覆盖子域、不含裸域）；设为 `false` 则逐域名精确键，适合担心域名前置场景下通配扩大覆盖范围的用户。 |
+| 参数名 | 类型 | 默认值 | 信任 | 归属 | 合并 | 功能说明与设计意图 |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
+| `dnsListen` | `string` | `'127.0.0.1:1053'`| `local` | `server` | `override` | Mihomo 本地 DNS 监听地址与端口（绑定非回环地址需开启 `dnsAllowNonLoopback`）。 |
+| `dnsAllowNonLoopback`| `boolean`| `false` | `local` | `server` | `override` | **安全铁律 INV-8**：是否允许监听非回环地址对外提供开放式 DNS 解析服务。 |
+| `allowPrivateDns` | `boolean` | `false` | `local` | `profile` | `override` | 是否允许使用内网/私网 IP 作为 DNS 解析器（如企业内部 DNS）。 |
+| `trustedPrivateCidrs`| `string[]`| `[]` | `local` | `profile` | `override` | 配合 `allowPrivateDns` 显式信任的私网解析器网段（如 `["192.168.1.0/24"]`）。 |
+| `protectedDomains` | `string[]` | `[]` | `local` | `profile` | `additive` | **受保护域名追加**：在内置 60+ 核心域名（GitHub/PayPal/RootCA 等）基线之外追加禁止被 hosts 覆盖的域名（只增不减）。 |
+| `dnsDefault` | `string[]` | 阿里/腾讯纯IP | `local` | `server` | `override` | **基础引导 DNS**：必须为纯 IP 格式，用于解析 DoH 域名破除递归死锁。 |
+| `dnsDirect` | `string[]` | 阿里/腾讯DoH | `local` | `server` | `override` | **国内直连域名解析链**：解析国内直连网站的 DoH 列表。 |
+| `dnsProxy` | `string[]` | Google/CF DoH | `local` | `server` | `override` | **海外代理域名解析链**：通过代理出口查询的 DoH 列表（防 DNS 污染）。 |
+| `dnsServer` | `string[]` | 阿里/腾讯纯IP | `local` | `server` | `override` | **节点服务器域名专用解析器**：直连无死锁解析订阅节点自身的 server 域名。未显式修改时，会把各订阅的 `proxy-server-nameserver` 按「节点域名 → 该订阅专属解析器」映射进内核原生 `proxy-server-nameserver-policy`（仅加密 DNS），通用节点解析器保持出厂纯 IP 默认值，多订阅互不共享；同源同后缀的多个节点域名折叠为一条 `.suffix` 通配键（覆盖任意层级子域、不含裸域，优先取最具体后缀），跨订阅或后缀下存在冲突域名时保留精确键；同名节点域名若对应不同解析器，整个域名不生成映射并回退默认 DNS；显式配置后用户值全局优先。 |
+| `dnsNodePolicyFold` | `boolean` | `true` | `local` | `server` | `override` | **节点域名映射通配折叠**：同源同后缀的多个节点域名折叠为一条 `.suffix` 键（覆盖子域、不含裸域）；设为 `false` 则逐域名精确键，适合担心域名前置场景下通配扩大覆盖范围的用户。 |
 
 > **内核版本要求**：节点域名映射依赖内核原生 `dns.proxy-server-nameserver-policy`，需要 Mihomo **≥ v1.19.21**（推荐最新稳定版）。映射生效时 `respect-rules` 保持 `true`，通用 `proxy-server-nameserver` 保持非空纯 IP 默认值，产物不再包含 `#RULES` 等兼容标记。升级内核后建议重跑 `MIHOMO_BIN=... node --test test/kernel/mihomo-kernel-contract.test.js` 校验字段语义。
 
@@ -718,9 +733,9 @@ routing:
 
 ### 8. 安全防漏与内核覆写
 
-| 参数名 | 类型 | 默认值 | 信任 | 合并 | 功能说明与设计意图 |
-| :--- | :--- | :--- | :---: | :---: | :--- |
-| `enableTrafficAudit` | `boolean`| `true` | `any` | `override` | **流量审计防漏**：强制非标端口（非 53/80/443 等常用服务端口）直连，防恶意吸血流量。 |
+| 参数名 | 类型 | 默认值 | 信任 | 归属 | 合并 | 功能说明与设计意图 |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
+| `enableTrafficAudit` | `boolean`| `true` | `any` | `profile` | `override` | **流量审计防漏**：强制非标端口（非 53/80/443 等常用服务端口）直连，防恶意吸血流量。 |
 
 > **BT / 下载分流**：`{ preset: 'bt' }` 负责 BT 客户端进程与追踪器（默认直连），`{ preset: 'download' }` 负责下载软件进程与下载规则集（默认走「下载策略」），两段都支持 `to` 整段改道；`{ preset: 'process' }` 只用于补充自定义进程名单（出厂为空，默认直连，同样支持 `to`）。**QUIC 拦截**由 `{ preset: 'quic' }` 控制。
 | `overwriteTun` | `boolean` | `true` | `any` | `override` | 注入高性能 TUN 虚拟网卡配置（包括 gvisor 协议栈、mtu 优化与自动路由）。 |
@@ -732,37 +747,37 @@ routing:
 
 ### 9. 节点裂变
 
-| 参数名 | 类型 | 默认值 | 信任 | 合并 | 功能说明与设计意图 |
-| :--- | :--- | :--- | :---: | :---: | :--- |
-| `enableFission` | `boolean` | `false` | `any` | `override` | **单域名多 IP 裂变开关**：将单个 DDNS 域名节点并发解析为多个物理实体节点。 |
-| `fissionStack` | `string` | `'all'` | `any` | `override` | 裂变协议栈偏好：`all` (双栈保留) \| `v4` (仅 IPv4) \| `v6` (仅 IPv6)。 |
-| `fissionMaxNodes` | `number` | `5` | `any` | `override` | 单个域名最大允许裂变产生的子节点数量。 |
-| `fissionExcludeKeywords`| `string[]`| `[]` | `any` | `override` | 包含这些关键词的节点跳过裂变（如含“负载均衡”或“故障转移”的节点）。 |
+| 参数名 | 类型 | 默认值 | 信任 | 归属 | 合并 | 功能说明与设计意图 |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
+| `enableFission` | `boolean` | `false` | `any` | `profile` | `override` | **单域名多 IP 裂变开关**：将单个 DDNS 域名节点并发解析为多个物理实体节点。 |
+| `fissionStack` | `string` | `'all'` | `any` | `profile` | `override` | 裂变协议栈偏好：`all` (双栈保留) \| `v4` (仅 IPv4) \| `v6` (仅 IPv6)。 |
+| `fissionMaxNodes` | `number` | `5` | `any` | `profile` | `override` | 单个域名最大允许裂变产生的子节点数量。 |
+| `fissionExcludeKeywords`| `string[]`| `[]` | `any` | `profile` | `override` | 包含这些关键词的节点跳过裂变（如含“负载均衡”或“故障转移”的节点）。 |
 
 ---
 
 ### 10. 规则集与图标仓库来源
 
-| 参数名 | 类型 | 默认值 | 信任 | 合并 | 功能说明与设计意图 |
-| :--- | :--- | :--- | :---: | :---: | :--- |
-| `geositeRepo` | `string` | `MetaCubeX/meta-rules-dat...` | `any` | `override` | geosite 域名规则集上游仓库路径（配合 `ruleProviderCDN` 拼接）。 |
-| `geoipRepo` | `string` | `MetaCubeX/meta-rules-dat...` | `any` | `override` | geoip 网段规则集上游仓库路径（配合 `ruleProviderCDN` 拼接）。 |
+| 参数名 | 类型 | 默认值 | 信任 | 归属 | 合并 | 功能说明与设计意图 |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
+| `geositeRepo` | `string` | `MetaCubeX/meta-rules-dat...` | `any` | `profile` | `override` | geosite 域名规则集上游仓库路径（配合 `ruleProviderCDN` 拼接）。 |
+| `geoipRepo` | `string` | `MetaCubeX/meta-rules-dat...` | `any` | `profile` | `override` | geoip 网段规则集上游仓库路径（配合 `ruleProviderCDN` 拼接）。 |
 
 ---
 
 ### 11. 进程分流名单
 
-| 参数名 | 类型 | 默认值 | 信任 | 合并 | 功能说明与设计意图 |
-| :--- | :--- | :--- | :---: | :---: | :--- |
-| `customProcessWin` | `string[]` | `[]` | `any` | `override` | Windows 下自定义进程名单（默认直连，可用 `to` 改道；仅在 routing 使用 `{ preset: process }` 时生效）。 |
-| `customProcessMac` | `string[]` | `[]` | `any` | `override` | macOS 下自定义进程名单（默认直连，可用 `to` 改道；仅在 routing 使用 `{ preset: process }` 时生效）。 |
-| `customProcessLin` | `string[]` | `[]` | `any` | `override` | Linux 下自定义进程名单（默认直连，可用 `to` 改道；仅在 routing 使用 `{ preset: process }` 时生效）。 |
-| `btProcessWin` | `string[]` | `['qBittorrent', 'Thunder', 'BitComet', 'uTorrent', 'aria2c']` | `any` | `override` | Windows 下 BT 客户端进程名单（`{ preset: bt }` 展开，默认直连，可用 `to` 改道）。 |
-| `btProcessMac` | `string[]` | `['Thunder', 'BitComet', 'qbittorrent', ...]` | `any` | `override` | macOS 下 BT 客户端进程名单（`{ preset: bt }` 展开，默认直连，可用 `to` 改道）。 |
-| `btProcessLin` | `string[]` | `['qbittorrent', 'aria2c', 'transmission-daemon']` | `any` | `override` | Linux 下 BT 客户端进程名单（`{ preset: bt }` 展开，默认直连，可用 `to` 改道）。 |
-| `downloadProcessWin` | `string[]` | `['IDMan', 'fdm']` | `any` | `override` | Windows 下下载软件进程名单（`{ preset: download }` 展开，默认走「下载策略」，可用 `to` 改道）。 |
-| `downloadProcessMac` | `string[]` | `['fdm']` | `any` | `override` | macOS 下下载软件进程名单（`{ preset: download }` 展开，默认走「下载策略」，可用 `to` 改道）。 |
-| `downloadProcessLin` | `string[]` | `[]` | `any` | `override` | Linux 下下载软件进程名单（`{ preset: download }` 展开，默认走「下载策略」，可用 `to` 改道）。 |
+| 参数名 | 类型 | 默认值 | 信任 | 归属 | 合并 | 功能说明与设计意图 |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
+| `customProcessWin` | `string[]` | `[]` | `any` | `profile` | `override` | Windows 下自定义进程名单（默认直连，可用 `to` 改道；仅在 routing 使用 `{ preset: process }` 时生效）。 |
+| `customProcessMac` | `string[]` | `[]` | `any` | `profile` | `override` | macOS 下自定义进程名单（默认直连，可用 `to` 改道；仅在 routing 使用 `{ preset: process }` 时生效）。 |
+| `customProcessLin` | `string[]` | `[]` | `any` | `profile` | `override` | Linux 下自定义进程名单（默认直连，可用 `to` 改道；仅在 routing 使用 `{ preset: process }` 时生效）。 |
+| `btProcessWin` | `string[]` | `['qBittorrent', 'Thunder', 'BitComet', 'uTorrent', 'aria2c']` | `any` | `profile` | `override` | Windows 下 BT 客户端进程名单（`{ preset: bt }` 展开，默认直连，可用 `to` 改道）。 |
+| `btProcessMac` | `string[]` | `['Thunder', 'BitComet', 'qbittorrent', ...]` | `any` | `profile` | `override` | macOS 下 BT 客户端进程名单（`{ preset: bt }` 展开，默认直连，可用 `to` 改道）。 |
+| `btProcessLin` | `string[]` | `['qbittorrent', 'aria2c', 'transmission-daemon']` | `any` | `profile` | `override` | Linux 下 BT 客户端进程名单（`{ preset: bt }` 展开，默认直连，可用 `to` 改道）。 |
+| `downloadProcessWin` | `string[]` | `['IDMan', 'fdm']` | `any` | `profile` | `override` | Windows 下下载软件进程名单（`{ preset: download }` 展开，默认走「下载策略」，可用 `to` 改道）。 |
+| `downloadProcessMac` | `string[]` | `['fdm']` | `any` | `profile` | `override` | macOS 下下载软件进程名单（`{ preset: download }` 展开，默认走「下载策略」，可用 `to` 改道）。 |
+| `downloadProcessLin` | `string[]` | `[]` | `any` | `profile` | `override` | Linux 下下载软件进程名单（`{ preset: download }` 展开，默认走「下载策略」，可用 `to` 改道）。 |
 
 ---
 
@@ -770,17 +785,17 @@ routing:
 
 > 💡 **说明**：此分类字段未设出厂硬编码默认值（在代码内优雅兜底），声明在配置中可立即生效。
 
-| 参数名 | 类型 | 运行兜底 | 信任 | 合并 | 功能说明与设计意图 |
-| :--- | :--- | :--- | :---: | :---: | :--- |
-| `subscriptions` | `object[]` | `[]` | `any` | `override` | **订阅清单**：支持 URL、单节点 URI 或结构化对象，详见下方示例。 |
-| `fetchProxyPort` | `number` | `undefined` | `local` | `override` | 本机拉取代理端口（如 `7890`）。留空表示直连拉取。 |
-| `fetchProxyStrategy`| `string` | `'auto'` | `local` | `override` | 拉取策略：`direct` (直连) \| `proxy` (代理) \| `auto` (失败自动走代理重试)。 |
-| `fetchRetry` | `number` | `2` | `any` | `override` | 单次拉取失败自动重试次数（超时/网络抖动/5xx 重试；DNS `NXDOMAIN`/`ENOTFOUND`、SSRF 策略拒绝与其余 4xx 快速失败不重试）。 |
-| `fetchTimeout` | `number` | `15` | `any` | `override` | 单次订阅请求超时时间（秒）。 |
-| `fetchStaleTtl` | `number` | `24` | `any` | `override` | 订阅拉取发生故障时，容灾复用上一次成功缓存内容的小时数（设为 `0` 关闭）。 |
-| `expireCutoffHours` | `number` | `24` | `any` | `override` | 到期前 N 小时判定订阅已停用并主动截断（默认 `24`，即到期时刻前 24 小时停用，避免到期当天继续下发已死节点；`0` 关闭提前截断）。停用后看板显示 `🛑 到期日 (已停用)`，真正过期后显示 `(已失效)`。 |
-| `expireAggregation` | `string` | `'min'` | `any` | `override` | 多订阅聚合时到期时间的计算方式：`min` (最早到期预警，推荐) \| `max` \| `first`。 |
-| `timezone` | `string` | `'local'` | `any` | `override` | 看板到期日期的展示时区：IANA 名称（如 `Asia/Shanghai`）或 `local`（跟随运行环境）。非法名称会告警并回退 `local`。 |
+| 参数名 | 类型 | 运行兜底 | 信任 | 归属 | 合并 | 功能说明与设计意图 |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
+| `subscriptions` | `object[]` | `[]` | `any` | `profile` | `override` | **订阅清单**：支持 URL、单节点 URI 或结构化对象，详见下方示例。 |
+| `fetchProxyPort` | `number` | `undefined` | `local` | `server` | `override` | 本机拉取代理端口（如 `7890`）。留空表示直连拉取。 |
+| `fetchProxyStrategy`| `string` | `'auto'` | `local` | `server` | `override` | 拉取策略：`direct` (直连) \| `proxy` (代理) \| `auto` (失败自动走代理重试)。 |
+| `fetchRetry` | `number` | `2` | `any` | `profile` | `override` | 单次拉取失败自动重试次数（超时/网络抖动/5xx 重试；DNS `NXDOMAIN`/`ENOTFOUND`、SSRF 策略拒绝与其余 4xx 快速失败不重试）。 |
+| `fetchTimeout` | `number` | `15` | `any` | `profile` | `override` | 单次订阅请求超时时间（秒）。 |
+| `fetchStaleTtl` | `number` | `24` | `any` | `profile` | `override` | 订阅拉取发生故障时，容灾复用上一次成功缓存内容的小时数（设为 `0` 关闭）。 |
+| `expireCutoffHours` | `number` | `24` | `any` | `profile` | `override` | 到期前 N 小时判定订阅已停用并主动截断（默认 `24`，即到期时刻前 24 小时停用，避免到期当天继续下发已死节点；`0` 关闭提前截断）。停用后看板显示 `🛑 到期日 (已停用)`，真正过期后显示 `(已失效)`。 |
+| `expireAggregation` | `string` | `'min'` | `any` | `profile` | `override` | 多订阅聚合时到期时间的计算方式：`min` (最早到期预警，推荐) \| `max` \| `first`。 |
+| `timezone` | `string` | `'local'` | `any` | `profile` | `override` | 看板到期日期的展示时区：IANA 名称（如 `Asia/Shanghai`）或 `local`（跟随运行环境）。非法名称会告警并回退 `local`。 |
 
 ```yaml
 # 订阅声明示例
@@ -817,43 +832,43 @@ subscriptions:
 
 ### 13. 运行模式与缓存
 
-| 参数名 | 类型 | 运行兜底 | 信任 | 合并 | 功能说明与设计意图 |
-| :--- | :--- | :--- | :---: | :---: | :--- |
-| `outputMode` | `string` | `'config'` | `any` | `override` | **交付形态**：`config` (完整配置) \| `nodes` (仅纯净 proxies 节点) \| `report` (审计报告 JSON)。 |
-| `output` | `string` | `'./dist/config.yaml'` | `local` | `override` | CLI 运行模式下最终文件的输出落地路径。 |
-| `enableCache` | `boolean` | `true` | `any` | `override` | 常驻服务模式下，是否启用内存构建缓存（根据完整配置结构指纹隔离）。 |
-| `cacheTtl` | `number` | `300` | `any` | `override` | **新鲜缓存有效时间**（秒）：此窗口内请求秒级命中 Fresh 缓存。同时作为**原始订阅快照 (L1)** 的新鲜期——L1 按订阅 URL 存储、与 Host 无关，因此预热拉取的内容可被不同客户端的首次请求直接复用。**修改此值会同时影响 L1 与 L2 两层新鲜期**。存在失败订阅的降级缓存会强制收紧为最多 60s，到期后转 Stale 并后台重试。 |
-| `cacheStaleMaxAge` | `number` | `86400` | `any` | `override` | **SWR 陈旧缓存最大容忍秒数**（默认 24h）：在此窗口内返回已有快照并异步重构；仅当全部订阅终态失效时才淘汰快照。快照实际失效时刻还会与各 stale 输入 `lastSuccessAt + fetchStaleTtl` 取最小值，输入到期即失效，不会出现「快照剩余时间大于输入剩余时间」。 |
-| `redactLevel` | `string` | `'partial'`| `local` | `override` | **日志脱敏档位**：`off` (本地开发完整展示) \| `partial` (生产推荐屏蔽凭据) \| `full` (隐藏全部IP与域名)。 |
-| `enableChineseConvert`| `boolean`| `false` | `any` | `override` | 是否启用节点与策略组名称的简繁中文全链路转换（需安装 `opencc-js`）。 |
-| `chineseConvertMode` | `string` | `'s2t'` | `any` | `override` | 转换方向：`s2t` (简体转繁体) \| `t2s` (繁体转简体)。 |
+| 参数名 | 类型 | 运行兜底 | 信任 | 归属 | 合并 | 功能说明与设计意图 |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
+| `outputMode` | `string` | `'config'` | `any` | `profile` | `override` | **交付形态**：`config` (完整配置) \| `nodes` (仅纯净 proxies 节点) \| `report` (审计报告 JSON)。 |
+| `output` | `string` | `'./dist/config.yaml'` | `local` | `server` | `override` | CLI 运行模式下最终文件的输出落地路径。 |
+| `enableCache` | `boolean` | `true` | `any` | `profile` | `override` | 常驻服务模式下，是否启用内存构建缓存（根据完整配置结构指纹隔离）。 |
+| `cacheTtl` | `number` | `300` | `any` | `profile` | `override` | **新鲜缓存有效时间**（秒）：此窗口内请求秒级命中 Fresh 缓存。同时作为**原始订阅快照 (L1)** 的新鲜期——L1 按订阅 URL 存储、与 Host 无关，因此预热拉取的内容可被不同客户端的首次请求直接复用。**修改此值会同时影响 L1 与 L2 两层新鲜期**。存在失败订阅的降级缓存会强制收紧为最多 60s，到期后转 Stale 并后台重试。 |
+| `cacheStaleMaxAge` | `number` | `86400` | `any` | `profile` | `override` | **SWR 陈旧缓存最大容忍秒数**（默认 24h）：在此窗口内返回已有快照并异步重构；仅当全部订阅终态失效时才淘汰快照。快照实际失效时刻还会与各 stale 输入 `lastSuccessAt + fetchStaleTtl` 取最小值，输入到期即失效，不会出现「快照剩余时间大于输入剩余时间」。 |
+| `redactLevel` | `string` | `'partial'`| `local` | `server` | `override` | **日志脱敏档位**：`off` (本地开发完整展示) \| `partial` (生产推荐屏蔽凭据) \| `full` (隐藏全部IP与域名)。 |
+| `enableChineseConvert`| `boolean`| `false` | `any` | `profile` | `override` | 是否启用节点与策略组名称的简繁中文全链路转换（需安装 `opencc-js`）。 |
+| `chineseConvertMode` | `string` | `'s2t'` | `any` | `profile` | `override` | 转换方向：`s2t` (简体转繁体) \| `t2s` (繁体转简体)。 |
 
 ---
 
 ### 14. 自定义规则入口
 
-| 参数名 | 类型 | 默认值 | 信任 | 合并 | 功能说明与设计意图 |
-| :--- | :--- | :--- | :---: | :---: | :--- |
-| `customRuleProviders`| `object` | `{}` | `local` | `override` | 自定义 Mihomo `rule-providers` 字典（声明外部规则集地址、行为与更新周期）。 |
-| `groups` | `object[]` | - | `local` | `override` | **统一策略组声明清单**：`{ ref: <键> }` 引用内置组目录（列了即激活，可覆写任意字段 / `disabled: true` 关闭），目录之外的组直接完整声明。**组不产出规则**。 |
-| `routing` | `object[]` | 出厂顺序表 | `local` | `override` | **分流表（规则唯一来源）**：数组顺序即优先级，条目为 `preset` / `service` / `rule` + `to`，`disabled: true` 跳过。详见第 4 节。 |
-| `subDomain` | `string \| string[]` | `[]` | `any` | `override` | **订阅服务域名或 IP**：自动注入为最前列直连规则与 fake-ip-filter，防刷新订阅陷入代理死锁。 |
+| 参数名 | 类型 | 默认值 | 信任 | 归属 | 合并 | 功能说明与设计意图 |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
+| `customRuleProviders`| `object` | `{}` | `local` | `profile` | `override` | 自定义 Mihomo `rule-providers` 字典（声明外部规则集地址、行为与更新周期）。 |
+| `groups` | `object[]` | - | `local` | `profile` | `override` | **统一策略组声明清单**：`{ ref: <键> }` 引用内置组目录（列了即激活，可覆写任意字段 / `disabled: true` 关闭），目录之外的组直接完整声明。**组不产出规则**。 |
+| `routing` | `object[]` | 出厂顺序表 | `local` | `profile` | `override` | **分流表（规则唯一来源）**：数组顺序即优先级，条目为 `preset` / `service` / `rule` + `to`，`disabled: true` 跳过。详见第 4 节。 |
+| `subDomain` | `string \| string[]` | `[]` | `any` | `profile` | `override` | **订阅服务域名或 IP**：自动注入为最前列直连规则与 fake-ip-filter，防刷新订阅陷入代理死锁。 |
 
 ---
 
 ### 15. 安全与资源配额
 
-| 参数名 | 类型 | 默认值 | 信任 | 合并 | 功能说明与设计意图 |
-| :--- | :--- | :--- | :---: | :---: | :--- |
-| `security` | `object` | 内部默认 | `local` | `override` | **服务运行资源配额**：定义单次允许的最大节点数、最大订阅包大小等防 DoS 阈值。 |
-| `allowedHosts` | `string \| string[]` | `[]` | `local` | `override` | **请求 Host 白名单**（仅常驻服务模式生效）：条目支持精确 FQDN 与 `*.` / `+.` 后缀通配（含裸域与任意级子域）。命中规则的 Host 才参与 `subDomain` 直连规则推导；未配置且监听非回环地址时，未鉴权请求的 Host 一律被忽略（fail-closed），已通过 `authToken` 鉴权的请求仍按 Host 自动嗅探。同一 Host 集合在合并前统一排序，保证缓存键收敛，防止任意 Host 制造缓存条目与重复构建（缓存投毒 / 放大攻击）。 |
-| `trustedProxies` | `string \| string[]` | `[]` | `local` | `override` | **受信反向代理地址**：支持精确 IP 与 CIDR（如 `10.0.0.0/8`）。仅当请求的直连 socket 地址命中该清单时才采信 `X-Forwarded-For` / `X-Real-IP`，并按「从右向左跳过受信代理」取首个不可信地址作为真实客户端；未配置时来源 IP 只取直连地址，任何转发头一律忽略，避免日志与限流被伪造。 |
-| `hosts` | `object` | `{}` | `local` | `override` | 静态自定义 hosts 映射表（受保护的核心域名默认被拒绝修改）。 |
-| `nameserverPolicy` | `object` | `{}` | `local` | `override` | 按域分流解析规则链（保留键不可覆盖）。 |
-| `trustedHostDomains`| `string[]` | `[]` | `local` | `override` | 允许被 hosts 覆盖的受保护域名豁免白名单（极少数需要 mock 的场景，谨慎使用）。 |
-| `allowInternalHosts`| `boolean` | `false` | `local` | `override` | 是否允许 hosts 解析指向局域网/保留私网地址（防内网探测 SSRF）。 |
-| `fakeIpFilter` | `string[]` | `[]` | `local` | `override` | 追加至内核 `fake-ip-filter` 的自定义放行域名列表。 |
-| `fakeIpFilterNodes`| `string` | `'smart'` | `local` | `override` | 节点防环注入模式：`smart` (智能主域泛化) \| `exact` (逐项保留) \| `off` (关闭)。 |
+| 参数名 | 类型 | 默认值 | 信任 | 归属 | 合并 | 功能说明与设计意图 |
+| :--- | :--- | :--- | :---: | :---: | :---: | :--- |
+| `security` | `object` | 内部默认 | `local` | `server` | `override` | **服务运行资源配额**：定义单次允许的最大节点数、最大订阅包大小等防 DoS 阈值。 |
+| `allowedHosts` | `string \| string[]` | `[]` | `local` | `server` | `override` | **请求 Host 白名单**（仅常驻服务模式生效）：条目支持精确 FQDN 与 `*.` / `+.` 后缀通配（含裸域与任意级子域）。命中规则的 Host 才参与 `subDomain` 直连规则推导；未配置且监听非回环地址时，未鉴权请求的 Host 一律被忽略（fail-closed），已通过 `authToken` 鉴权的请求仍按 Host 自动嗅探。同一 Host 集合在合并前统一排序，保证缓存键收敛，防止任意 Host 制造缓存条目与重复构建（缓存投毒 / 放大攻击）。 |
+| `trustedProxies` | `string \| string[]` | `[]` | `local` | `server` | `override` | **受信反向代理地址**：支持精确 IP 与 CIDR（如 `10.0.0.0/8`）。仅当请求的直连 socket 地址命中该清单时才采信 `X-Forwarded-For` / `X-Real-IP`，并按「从右向左跳过受信代理」取首个不可信地址作为真实客户端；未配置时来源 IP 只取直连地址，任何转发头一律忽略，避免日志与限流被伪造。 |
+| `hosts` | `object` | `{}` | `local` | `server` | `override` | 静态自定义 hosts 映射表（受保护的核心域名默认被拒绝修改）。 |
+| `nameserverPolicy` | `object` | `{}` | `local` | `server` | `override` | 按域分流解析规则链（保留键不可覆盖）。 |
+| `trustedHostDomains`| `string[]` | `[]` | `local` | `server` | `override` | 允许被 hosts 覆盖的受保护域名豁免白名单（极少数需要 mock 的场景，谨慎使用）。 |
+| `allowInternalHosts`| `boolean` | `false` | `local` | `server` | `override` | 是否允许 hosts 解析指向局域网/保留私网地址（防内网探测 SSRF）。 |
+| `fakeIpFilter` | `string[]` | `[]` | `local` | `profile` | `override` | 追加至内核 `fake-ip-filter` 的自定义放行域名列表。 |
+| `fakeIpFilterNodes`| `string` | `'smart'` | `local` | `profile` | `override` | 节点防环注入模式：`smart` (智能主域泛化) \| `exact` (逐项保留) \| `off` (关闭)。 |
 
 ---
 

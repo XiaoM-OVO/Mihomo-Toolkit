@@ -1,7 +1,7 @@
-# 多租户与自助配置（设计草案）
+# 多租户与自助配置（设计文档）
 
-> **状态**：草案（未冻结，实施前评审）。  
-> 本文只定义目标、边界与接口契约；落地后按仓库约定把实施过程记录移入 `docs/history/`。  
+> **状态**：**Phase 1 已实施**（记录见 [history/multi-tenant-phase1.md](history/multi-tenant-phase1.md)）；**Phase 2 待开发**（`/manage` 管理面当前未挂载）；Phase 3 可选。  
+> 本文定义目标、边界与接口契约；实施记录移入 `docs/history/`。  
 > 相关契约：[service.md](service.md)、[security.md](security.md)、[CONFIGURATION.md](CONFIGURATION.md)、[ARCHITECTURE.md](ARCHITECTURE.md)。
 
 ---
@@ -45,16 +45,16 @@
 - `include` / `servicesConfigFile` 既 `trust: 'local'` 又 `scope: 'server'`；
 - 安全默认：**未登记字段一律禁止写入用户层**（fail-closed）。
 
-初始 `scope: 'server'` 建议清单（实施时逐字段在注册表定稿）：
+已定稿的 `scope: 'server'` 清单（27 项，详见 [CONFIGURATION.md §1.2.1](CONFIGURATION.md#121-字段归属层-scope-与多租户)）：
 
 - 基础：`include`、`servicesConfigFile`、`logLevel`
 - 运行与配额：`output`、`maxConcurrentBuilds`、`refreshCooldown`、`autoRefreshInterval`、`enableWarmup`、`enableUrlParams`、`redactLevel`、`security`
 - 网络/代理：`fetchProxyPort`、`fetchProxyStrategy`
-- 本机控制面 / DNS 宿主面：`hosts`、`nameserverPolicy`、`trustedHostDomains`、`allowInternalHosts`、`allowedHosts`、`trustedProxies`、`authToken`、`dns*`（全部以 `dns` 开头的字段）
-- 其余业务字段默认 `scope: 'profile'`，包括 `subscriptions`、`routing`、`groups`、`customRuleProviders`、`customServices`、`pools`、`exemptGroups` 及清洗/命名/图标/裂变/进程名单/测速/内核覆写类字段。
+- 本机控制面 / DNS 宿主面：`hosts`、`nameserverPolicy`、`trustedHostDomains`、`allowInternalHosts`、`allowedHosts`、`trustedProxies`、`authToken`、`dns*`（全部以 `dns` 开头的字段，7 项）
+- 其余 92 个业务字段为 `scope: 'profile'`，包括 `subscriptions`、`routing`、`groups`、`customRuleProviders`、`customServices`、`pools`、`exemptGroups` 及清洗/命名/图标/裂变/进程名单/测速/内核覆写类字段。
 
 > 登记表示例：`{ key: 'routing', ..., trust: 'local', scope: 'profile' }`；`{ key: 'include', ..., trust: 'local', scope: 'server' }`。  
-> [CONFIGURATION.md](CONFIGURATION.md) 同步补「归属层」列（实施阶段）。`verify:docs` 不校验字段表，但相关单测需补 scope 断言。
+> [CONFIGURATION.md](CONFIGURATION.md) 字段表已同步「归属」列；`test/security/profile-scope.test.js` 对 scope 派生结果与白名单断言。
 
 ---
 
@@ -205,15 +205,15 @@ ctx = {
 
 ## 7. 安全清单（实施必查）
 
-- [ ] token 只存哈希；全链路日志/错误/审计不落明文；管理接口不接受 query token。
-- [ ] 会话 Cookie `HttpOnly` + `SameSite=Strict`（HTTPS 下 `Secure`）；写操作 CSRF + Origin 校验；登录限速。
-- [ ] 严格 CSP、输出转义、JSON API 不反射未转义输入；响应 `no-store` / `nosniff`。
-- [ ] 字段写入白名单（`scope` 派生，默认拒绝）；`include` / `servicesConfigFile` / 挂载 / 本地订阅路径在用户层加载器内硬拒绝。
-- [ ] profile id 与路径正则约束 + `realpath` 目录逃逸校验；写入原子 rename、不跟随符号链接。
-- [ ] 每 profile 并发生成配额 + 全局上限 + 写操作限流；防止单人拖垮所有人。
-- [ ] 跨租户不可见：缓存键带 profileId、`buildHealth`/刷新冷却按 profile 隔离、`/healthz` 无无凭据明细、日志带 profile 标签。
-- [ ] 订阅 URL 仍走 SSRF 预检；错误回显不泄露上游细节与本地路径。
-- [ ] 审计覆盖 save/preview?/login 失败/token 轮换与吊销；审计文件权限 600。
+- [x] token 只存哈希；全链路日志/错误/审计不落明文；CLI 管理不接受 query token（registry/CLI 已在 Phase 1 落地；HTTP 管理面在 Phase 2 复核）。
+- [ ] 会话 Cookie `HttpOnly` + `SameSite=Strict`（HTTPS 下 `Secure`）；写操作 CSRF + Origin 校验；登录限速。（Phase 2）
+- [ ] 严格 CSP、输出转义、JSON API 不反射未转义输入；响应 `no-store` / `nosniff`。（Phase 2）
+- [x] 字段写入白名单（`scope` 派生，默认拒绝）；`include` / `servicesConfigFile` / 挂载 / 本地订阅路径在用户层加载器内硬拒绝。
+- [x] profile id 与路径正则约束 + `realpath` 目录逃逸校验；写入原子 rename、不跟随符号链接。
+- [x] 每 profile 并发生成配额 + 全局上限；写操作限流（Phase 2 补齐 `/manage` 写限流）。
+- [x] 跨租户不可见：缓存键带 profileId、`buildHealth`/刷新冷却按 profile 隔离、`/healthz` 无无凭据明细（日志 profile 标签在 Phase 2 复核细化）。
+- [x] 订阅 URL 仍走 SSRF 预检；错误回显不泄露上游细节与本地路径（profile 失效统一 503 通用文案）。
+- [ ] 审计覆盖 save/preview?/login 失败/token 轮换与吊销；审计文件权限 600。（Phase 2；Phase 1 的 token 生命周期由 CLI 维护，尚不写 `audit.jsonl`）
 
 ---
 
@@ -251,14 +251,14 @@ ctx = {
 
 ---
 
-## 9. 待确认决策（实施前拍板）
+## 9. 已确认决策（实施依据）
 
-1. `PROFILES_DIR` 默认 `./data` 是否合适（Docker 需挂载卷）；registry 是否允许直接手改热重载。
-2. Phase 2 表单覆盖范围：是否仅给「订阅 + 常用开关」做图形化，`groups`/`routing` 留到 Phase 3 YAML 编辑器？
-3. 每 profile 缓存上限（16 条）与默认并发（2）取值；预览构建是否计入并发配额。
-4. 用户层是否允许 `pools` / `exemptGroups` 编辑（当前草案：允许）。
-5. `/manage` 是否提供配置开关默认关闭（仅 registry 存在时开启）；是否要求管理员在反代层限制该路径来源。
-6. 管理员是否需要一个只读的全局 profile 列表 API（当前：只走 CLI，不暴露 HTTP 管理面）。
+1. `PROFILES_DIR` 默认 `./data`；registry 与 profile 配置均允许直接手改并热重载（按文件变化重新加载）。
+2. Phase 2 表单覆盖范围：订阅清单 + 分流预设开关 + 常用清洗/重命名开关；`groups` 与完整 `routing` 表编辑留到 Phase 3。
+3. 每 profile 并发默认 `2`、缓存上限 `16` 条；预览构建计入并发配额。
+4. 用户层允许编辑 `pools` / `exemptGroups`。
+5. `/manage` 仅在 registry 存在时挂载（等价于默认关闭）；不提供管理员 Web 后台，全局配置由管理员 CLI / 文件维护。
+6. 不提供管理员 HTTP profile 列表 API，账号管理只走 `user` CLI。
 
 ---
 

@@ -17,6 +17,29 @@ v4 与 3.x **不是升级关系，而是并列关系**，两者交付形态不�
 
 ---
 
+## 未发布（多租户 Phase 1）
+
+> 设计见 [docs/MULTI_TENANT.md](docs/MULTI_TENANT.md)，实施明细见 [docs/history/multi-tenant-phase1.md](docs/history/multi-tenant-phase1.md)。未配置 registry 时行为与既有单 token 模式保持一致。
+
+### 🔐 多租户服务端底座
+
+- **字段归属 `scope` 维度**：`field-registry.js` 为全部 119 个字段派生 `scope: 'server'`（27 项）/`scope: 'profile'`（92 项），与 `trust` 独立；未知字段默认拒绝。
+- **profile 配置 fail-closed**：用户层只接受 `scope: 'profile'` 字段，加载期不展开 `include`/挂载路径、拒绝 `servicesConfigFile` 与本地订阅路径；`subscriptions` 只允许 `http(s)` URL 或白名单内联节点 URI。
+- **账号登记表与 token 哈希**：`PROFILES_DIR`（默认 `./data`）下 `registry.yaml` 只存 `sha256` 哈希；token 为 `mtk_` + 32 字节随机（一次性打印）；registry 与 profile 配置均支持热重载。
+- **CLI `user` 子命令**：`list|add|rotate|revoke|disable|enable`，支持 `--role`、`--name`、`--from-config`、`--max-concurrent`、`--max-subscriptions`、`--profiles-dir`，`list --json` 契约稳定且不泄露 token/完整哈希。
+- **运行时隔离**：每 profile 独立 `ProfileCache`（上限 16）、单飞/退避/刷新冷却与构建健康快照；缓存键升级 v3 并纳入 profile 段（`profile:v3:p:<id>:<hash>` / `profile:v3:legacy:<hash>`）。
+- **鉴权与权限收窄**：registry token 哈希查表 → 停用/吊销/未知 401；`AUTH_TOKEN`/根 `authToken` 映射为隐藏 legacy admin；普通用户携带 `url/config/refresh/force/debug/mode` 参数返回 403（`os` 保留）。
+- **配额与降级**：单 profile 并发超限返回 429（`Retry-After: 5`），全局并发超限 503；有效订阅上限取 `min(profile 配额, 服务端 security.maxSubscriptionUrls)`；profile 非法/缺失/超配额返回通用 503 且不影响其他 profile。
+- **`/healthz` 分级**：未鉴权/普通用户仅返回聚合信息；registry admin 与 legacy admin 额外返回 `profiles` 健康快照。
+- **调度与停机**：registry 模式下单调度器按 profile 扫描到期项并独立标记刷新状态；优雅停机等待刷新/构建排空。
+
+### 🧪 测试与文档
+
+- 新增 `test/security/profile-scope.test.js`（20 用例）、`test/server/multi-tenant-server.test.js`（7 用例）、`test/targets/user-cli.test.js`（7 用例）。
+- 同步更新 `docs/service.md`、`docs/security.md`、`docs/cli.md`、`docs/CONFIGURATION.md`（字段表新增「归属」列）、`docs/ARCHITECTURE.md`、`docs/MULTI_TENANT.md` 与 `docs/history/multi-tenant-phase1.md`。
+
+---
+
 ## v4.0.0（2026-12-07）正式版
 
 > 首个正式版。核心架构与声明式策略 DSL 自 beta 起冻结，本次仅做发版收尾、可发现性补强与稳定性修复。

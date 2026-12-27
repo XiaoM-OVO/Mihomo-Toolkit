@@ -39,6 +39,46 @@ HOST=0.0.0.0 PORT=8080 CONFIG_PATH=/path/to/my-config.yaml AUTH_TOKEN=your-token
 
 > **Token 传递方式**：`?token=xxx` 会随完整 URL 落入 nginx / Caddy / CDN 等反代的访问日志与浏览器历史，HTTPS 只保护传输过程。客户端支持自定义请求头时请改用 `Authorization: Bearer xxx`；只能走 URL 时，请在反代日志格式中屏蔽查询串（如 nginx 的 `log_format` 去掉 `$request` 中的 `$args`）。本服务自身日志始终将 token 脱敏为 `***`。
 
+## 多租户（Phase 1：账号登记表 + profile 隔离）
+
+服务端支持多 profile 隔离运行。**未配置账号登记表时保持原有单 token 行为，输出与现有测试逐字节一致**；只有 `PROFILES_DIR/registry.yaml`（`PROFILES_DIR` 默认 `./data`，支持 `--profiles-dir` / `profilesDir` 覆盖）存在时，才进入多租户模式。
+
+### 数据布局与管理员命令
+
+```text
+PROFILES_DIR/                       # 默认 ./data
+  registry.yaml                     # 账号登记表：只存 token 哈希（sha256:<hex>），不含明文
+  profiles/
+    <profileId>.yaml                # 用户层配置：只允许 scope: profile 字段
+```
+
+```bash
+./m-tk user add alice --name Alice --max-concurrent 2 --max-subscriptions 5
+./m-tk user add me --role admin --from-config ./config.yaml
+./m-tk user list [--json]
+./m-tk user rotate alice
+./m-tk user revoke alice
+./m-tk user disable alice
+./m-tk user enable alice
+```
+
+- 登记项含 `id / name / role(admin|user) / tokenHash / config / disabled / limits`；`config` 只能指向 `PROFILES_DIR/profiles/` 内的 `.yaml` 文件（目录逃逸与符号链接逃逸一律拒绝）。
+- `add` / `rotate` 只在终端打印一次 `mtk_` 开头的随机 token；服务端只按 `sha256` 哈希索引查找。`revoke` 清空哈希，`disable` 停用账号；两者都会让旧 token 立即返回 401。
+- registry 与 profile 配置都支持运行期热重载：更新 registry 后账号增删、token 轮换/停用立即生效；直接编辑 `profiles/<id>.yaml` 也会按 mtime 重新加载。
+- 完整字段归属与后续 Phase 2 `/manage` 规划见 [MULTI_TENANT.md](MULTI_TENANT.md)。当前 Phase 1 **不提供 `/manage` HTTP 管理面/UI**，账号与配额统一经 CLI 维护。
+
+### 鉴权、隔离与配额
+
+- **凭据解析**：请求 token（`?token=` 或 `Authorization: Bearer`）先算哈希查 registry，命中且未停用则使用对应 profile；否则按常量时间比较回退到根配置 `authToken` / `AUTH_TOKEN`（映射为隐藏的 legacy admin profile，使用根 `config.yaml` 构建）。都未命中或账号已停用返回 401。`AUTH_TOKEN` 环境变量始终优先于根配置 `authToken`。
+- **参数收窄**：普通 `user` profile 携带 `url` / `config` / `refresh` / `force` / `debug` / `mode` 查询参数返回 403（`os` 参数仍允许）；`admin` profile 与隐藏 legacy admin 可正常使用参数化入口。
+- **fail-closed 加载**：profile 配置只允许 `scope: profile` 字段。出现 `include`、`servicesConfigFile`、`authToken`、`dns*`、挂载路径、`security` 等任意服务端字段，或未知字段、坏 YAML、缺失配置文件、超过 `maxSubscriptions` 配额时，该 profile 的 `/sub` 返回 `503`（`Retry-After: 5`，通用错误文案，不回显本地路径），不影响其他 profile。运行期从合法热更新到非法时保留上一份有效配置（与既有热重载语义一致）；启动即非法则进入加载失败状态。`subscriptions` 只接受 `http(s)` URL 与内联节点 URI，拒绝 `file://` 与本地路径。
+- **隔离**：每个 profile 拥有独立产物缓存（`ProfileCache`，上限 16 条）、独立刷新冷却/退避/单飞状态与构建健康快照；缓存键 `profile:v3:<profileId 或 legacy>:<hash>`，不会跨租户命中。产物只包含本人订阅节点。
+- **并发与配额**：每 profile 并发上限 `limits.maxConcurrentBuilds`（默认 2），超限返回 `429` + `Retry-After: 5`；全局并发上限沿用根配置 `maxConcurrentBuilds`（默认 8），超限返回 `503` + `Retry-After: 5`。每个 profile 的有效订阅数上限取 `min(limits.maxSubscriptions（默认 20）, 根 security.maxSubscriptionUrls（默认 20）)`。
+- **`/healthz` 分级**：未鉴权、普通用户或无效 token 仅返回聚合字段（`status / service / version / uptime / activeBuilds / maxConcurrentBuilds / cache`），不暴露 profile 列表、订阅数量或失败标签；携带 admin 凭据（registry 中 `role: admin` 的 profile 或隐藏 legacy admin token）时额外返回 `profiles` 健康快照数组（每个 profile 的缓存/健康状态，不含 token 明文）。
+- **后台任务**：多租户模式下由单一调度器遍历启用的 profile，按 profile 独立标记刷新/预热状态，避免 profile 间互相阻塞；优雅停机等待进行中的构建与刷新排空。
+
+> 提示：`/sub?token=xxx` 仍会进入反代访问日志，建议使用 `Authorization: Bearer xxx` 或在反代日志格式中去除查询串；本服务自身日志始终对 token 脱敏。
+
 ## 接入方式选型
 
 `authToken` 与 `allowedHosts` 是两个独立开关，按部署场景组合即可，无需同时开启：

@@ -105,7 +105,8 @@ src/
 │   ├── cli.js                    # 命令行工具适配器 (mihomo-toolkit)
 │   ├── list.js                   # `list` 子命令：只读反射可引用组 / 预设 / 宏 / 池 / 服务
 │   ├── explain.js                # `--explain` 激活摘要渲染（人类可读 + JSON 契约）
-│   └── server.js                 # 常驻 HTTP 订阅服务 (/sub, /healthz, Token鉴权)
+│   ├── user.js                   # 多租户账号管理子命令：registry / token 生命周期与 profile 配置生成
+│   └── server.js                 # 常驻 HTTP 订阅服务 (/sub, /healthz, Token鉴权, 多租户运行时隔离)
 │
 ├── 2. pipeline/                  # 🚀 Layer 2: 交付流水线编排调度层 (与交付形态 1:1 映射)
 │   ├── engine.js                 # 全流程总调度引擎 (生命周期早退与 Checkpoint 截断)
@@ -191,7 +192,8 @@ src/
 │   ├── defaults.js               # 出厂默认配置 (由 field-registry 派生)
 │   ├── include.js                # 配置片段挂载 include (主文件优先/环路防护)
 │   ├── mounts.js                 # 外挂文件载入与存在性校验
-│   └── ua-variant.js             # 客户端 UA 变体解析 (匹配表归一化/移动端识别纯函数)
+│   ├── ua-variant.js             # 客户端 UA 变体解析 (匹配表归一化/移动端识别纯函数)
+│   └── profiles.js               # 多租户 registry 原子存取、token 哈希与 profile 配置 scope 校验 (fail-closed)
 │
 ├── 7. data/                      # 📦 Layer 7: 只读运行基础层 (静态基线与字典)
 │   ├── index.js                  # 基础层统一导出

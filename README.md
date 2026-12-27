@@ -137,7 +137,7 @@ overwriteTun: true               # 注入 TUN 虚拟网卡配置
 
 ## 🏗️ 架构与演进
 
-采用洋葱分层（自顶向下）：`src/targets/` → `src/pipeline/` → `src/strategy/` → `src/core/` → `src/io/` → `src/config/` → `src/data/` → `src/infra/`。高频纯计算与底层 I/O 副作用严格隔离，全仓 111 个源文件的物理映射、调用拓扑与算法机理见 [ARCHITECTURE.md](docs/ARCHITECTURE.md)；里程碑与后续规划见 [ROADMAP.md](docs/ROADMAP.md)，历史决策与实施记录见 [docs/ 索引](docs/README.md)。
+采用洋葱分层（自顶向下）：`src/targets/` → `src/pipeline/` → `src/strategy/` → `src/core/` → `src/io/` → `src/config/` → `src/data/` → `src/infra/`。高频纯计算与底层 I/O 副作用严格隔离，全仓 113 个源文件的物理映射、调用拓扑与算法机理见 [ARCHITECTURE.md](docs/ARCHITECTURE.md)；里程碑与后续规划见 [ROADMAP.md](docs/ROADMAP.md)，历史决策与实施记录见 [docs/ 索引](docs/README.md)。
 
 ```mermaid
 flowchart LR
@@ -160,7 +160,8 @@ flowchart LR
 | :--- | :--- |
 | [CONFIGURATION.md](docs/CONFIGURATION.md) | 配置全景字典：15 大分类、100+ 参数逐项语义与默认值 |
 | [docs/cli.md](docs/cli.md) | CLI 命令行手册：全部参数、`list` 子命令、JSON 输出契约 |
-| [docs/service.md](docs/service.md) | HTTP 订阅服务手册：部署、鉴权、安全姿态、配额、缓存 |
+| [docs/service.md](docs/service.md) | HTTP 订阅服务手册：部署、鉴权、安全姿态、配额、缓存、多租户 |
+| [docs/MULTI_TENANT.md](docs/MULTI_TENANT.md) | 多租户与自助配置：profile 隔离、字段 scope、账号登记表与分阶段落地 |
 | [docs/security.md](docs/security.md) | 安全模型手册：信任分级与五大防护机制 |
 | [docs/faq.md](docs/faq.md) | 常见问题：改名、容灾 403/502、顶层字段剥离、鉴权 403、客户端接入 |
 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) | 分层架构、调用拓扑、缓存状态机与威胁模型 |
