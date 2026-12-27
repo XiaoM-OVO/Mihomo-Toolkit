@@ -532,20 +532,21 @@ describe('【Server】Phase 2 /manage 自助管理面', () => {
       assert.equal(masked.json.redactPlaceholder, PROFILE_REDACT_PLACEHOLDER);
       assert.ok(Array.isArray(masked.json.fields));
       const fieldKeys = masked.json.fields.map(item => item.key);
-      for (const key of ['subscriptions', 'routingPresets', 'enableDedupe', 'enableNodeSort', 'removeInfoNodes', 'enableNodeRename', 'renameTemplate', 'strictRegionMatch']) {
+      for (const key of ['subscriptions', 'enableDedupe', 'enableNodeSort', 'removeInfoNodes', 'enableNodeRename', 'renameTemplate', 'strictRegionMatch']) {
         assert.ok(fieldKeys.includes(key), `缺少纳管字段 ${key}`);
       }
+      // 分流开关因与 routing DSL 语义冲突已移除：不再暴露预设/状态元数据或纳管值
+      assert.equal(fieldKeys.includes('routingPresets'), false);
+      assert.equal(masked.json.presets, undefined);
+      assert.equal(masked.json.presetStatus, undefined);
+      assert.equal(masked.json.managed.routingPresets, undefined);
       assert.equal(masked.json.fields.find(item => item.key === 'subscriptions').redact[0], 'url');
-      assert.equal(masked.json.presets.length, 15);
       assert.equal(masked.json.managed.subscriptions[0].url, PROFILE_REDACT_PLACEHOLDER);
       assert.equal(masked.json.managed.subscriptions[1].url, PROFILE_REDACT_PLACEHOLDER);
       assert.equal(masked.json.config.subscriptions[0].url, PROFILE_REDACT_PLACEHOLDER);
       assert.equal(masked.json.config.subscriptions[1].url, PROFILE_REDACT_PLACEHOLDER);
       assert.ok(!masked.body.includes('example.com/sub-a'));
       assert.ok(!masked.body.includes('example.com/sub-b'));
-      // 显式 routing 清单缺少的预设视为关闭；ai 被显式 disabled；streaming 的 direction 条目不计入预设开关
-      assert.equal(masked.json.managed.routingPresets.ai, false);
-      assert.equal(masked.json.managed.routingPresets.quic, false);
       assert.equal(masked.json.config.groups[0].name, '自定义组');
 
       const revealed = await request(app.port, 'GET', '/manage/api/profile?reveal=1', { headers: profileHeaders });
@@ -617,23 +618,24 @@ describe('【Server】Phase 2 /manage 自助管理面', () => {
       assert.equal(badType.json.errors[0].code, 'invalid-type');
 
       const badPreset = await request(app.port, 'PUT', '/manage/api/profile', {
-        body: { routingPresets: { nonexistent: true } },
+        body: { routingPresets: { ai: true } },
         headers: writeHeaders
       });
-      assert.equal(badPreset.status, 422);
-      assert.equal(badPreset.json.errors[0].code, 'unknown-preset');
+      assert.equal(badPreset.status, 400);
+      assert.equal(badPreset.json.errors[0].code, 'unknown-field');
+      assert.equal(badPreset.json.errors[0].path, 'routingPresets');
 
       // 校验失败均不得落盘
       assert.equal(fs.readFileSync(configPath, 'utf8'), originalRaw);
 
       // 正常保存：只改 dirty 字段
+      const originalRouting = yaml.parse(originalRaw).routing;
       const subscriptionPatch = revealed.json.managed.subscriptions.map((sub, index) => (
         index === 0 ? { ...sub, tag: '主力（新）' } : { ...sub, enabled: true }
       ));
       const save = await request(app.port, 'PUT', '/manage/api/profile', {
         body: {
           subscriptions: subscriptionPatch,
-          routingPresets: { ai: true, game: true },
           enableDedupe: true,
           renameTemplate: '{region} {index}',
           strictRegionMatch: true
@@ -645,7 +647,7 @@ describe('【Server】Phase 2 /manage 自助管理面', () => {
       assert.equal(save.json.changed, true);
       assert.ok(save.headers.etag && save.headers.etag !== etag);
       assert.equal(save.json.etag, save.headers.etag);
-      assert.deepEqual([...save.json.fields].sort(), ['enableDedupe', 'renameTemplate', 'routingPresets', 'strictRegionMatch', 'subscriptions'].sort());
+      assert.deepEqual([...save.json.fields].sort(), ['enableDedupe', 'renameTemplate', 'strictRegionMatch', 'subscriptions'].sort());
 
       const updatedRaw = fs.readFileSync(configPath, 'utf8');
       assert.match(updatedRaw, /# 用户配置注释：请保留我/);
@@ -659,10 +661,8 @@ describe('【Server】Phase 2 /manage 自助管理面', () => {
       assert.equal(updated.strictRegionMatch, true);
       assert.equal(updated.groups[0].name, '自定义组');
       assert.equal(updated.pools[0].name, '保留池');
-      // ai 恢复启用；game 追加启用；带 direction 的自定义条目保留且未被开关误伤
-      assert.ok(updated.routing.some(item => item.preset === 'ai' && item.disabled !== true));
-      assert.ok(updated.routing.some(item => item.preset === 'game' && item.disabled !== true));
-      assert.ok(updated.routing.some(item => item.preset === 'streaming' && item.direction === 'split' && item.disabled === true));
+      // 未纳管 routing（含 preset / direction 等 DSL 条目）必须原样保留
+      assert.deepEqual(updated.routing, originalRouting);
       // 归一化默认值不灌入文件
       assert.equal(updated.cacheTtl, undefined);
       assert.equal(updated.outputMode, undefined);
@@ -801,15 +801,15 @@ describe('【Server】Phase 2 /manage 自助管理面', () => {
 
       // 预览非法草稿：错误路径与保存门禁一致，不落盘
       const badPreview = await request(app.port, 'POST', '/manage/api/profile/preview', {
-        body: { routingPresets: { ghost: true } },
+        body: { enableDedupe: 'yes' },
         headers: { Cookie: cookie, Origin: origin, 'X-CSRF-Token': csrf }
       });
       assert.equal(badPreview.status, 422);
-      assert.equal(badPreview.json.errors[0].code, 'unknown-preset');
-      assert.equal(badPreview.json.errors[0].path, 'routingPresets.ghost');
+      assert.equal(badPreview.json.errors[0].code, 'invalid-type');
+      assert.equal(badPreview.json.errors[0].path, 'enableDedupe');
 
       const badSave = await request(app.port, 'PUT', '/manage/api/profile', {
-        body: { routingPresets: { ghost: true } },
+        body: { enableDedupe: 'yes' },
         headers: writeHeaders
       });
       assert.equal(badSave.status, 422);

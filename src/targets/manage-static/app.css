@@ -316,27 +316,6 @@ button:focus-visible,
   cursor: pointer;
 }
 
-.preset-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 8px;
-  margin-top: 10px;
-}
-
-.preset-item {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 8px 10px;
-  background: var(--surface-alt);
-}
-
-.preset-item .preset-key {
-  display: block;
-  color: var(--muted);
-  font-size: 0.78rem;
-  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
-}
-
 .dirty-badge {
   display: inline-block;
   margin-left: 6px;

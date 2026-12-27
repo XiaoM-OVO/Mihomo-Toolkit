@@ -19,7 +19,6 @@ const path = require('path');
 const crypto = require('crypto');
 const yaml = require('yaml');
 const { PROFILE_SCOPE_FIELDS, SERVER_SCOPE_FIELDS, INLINE_URI_SCHEMES } = require('../data');
-const { PRESET_DEFINITIONS, DEFAULT_ROUTING } = require('../data/default-routing');
 
 /** Profile id 白名单正则：小写字母/数字/下划线/短横线，长度 1-32 */
 const PROFILE_ID_PATTERN = /^[a-z0-9_-]{1,32}$/;
@@ -47,16 +46,9 @@ const INLINE_URI_SCHEME_SET = new Set(INLINE_URI_SCHEMES);
 /** 打码占位符：GET 打码响应与 PUT 回写拒绝共用，避免把展示用占位值写进配置 */
 const PROFILE_REDACT_PLACEHOLDER = '***REDACTED***';
 
-/** 分流预设开关的稳定展示/插入顺序（必须与 PRESET_DEFINITIONS 键集合一致） */
-const PROFILE_ROUTING_PRESET_ORDER = Object.freeze([
-  'subscription', 'quic', 'ads', 'ai', 'streaming', 'social', 'game', 'dev',
-  'specialized', 'system', 'process', 'bt', 'download', 'domestic', 'final'
-]);
-
 /** 纳管字段的合法控件类型 */
 const PROFILE_FORM_KINDS = new Set([
   'subscription-list',
-  'routing-presets',
   'boolean',
   'string',
   'string[]'
@@ -66,22 +58,20 @@ const PROFILE_FORM_KINDS = new Set([
  * Phase 2 自助表单纳管字段清单（`表单 key → { kind, bound, phase, resettable?, redact? }`）。
  * 与 `field-registry` 的字段声明解耦：这里只冻结「表单可以写哪些字段、用什么控件」，
  * 字段说明/类型投影仍来自 field-registry；未列入本表的 `scope: profile` 字段一律拒绝写入。
- * `bound` 指向实际写入 config 文件的顶层字段；`routingPresets` 是绑定 `routing` 的合成开关。
+ * `bound` 指向实际写入 config 文件的顶层字段。
+ *
+ * 注意：`routing` 不提供开关式表单控件。分流规则只认 DSL 表「表里出现即生效、没写就没有」，
+ * 用布尔开关二次投影 `preset` / `service` / `rule` / `direction` / `to` 会与 DSL 语义冲突，
+ * 完整分流表编辑留到 Phase 3（当前由用户直接编辑 profile 文件并热重载）。
  */
 const PROFILE_FORM_FIELDS = Object.freeze({
-  // 一期：订阅清单 + 分流预设开关
+  // 一期：订阅清单（分流 preset 开关因与 DSL 语义冲突已移除）
   subscriptions: Object.freeze({
     kind: 'subscription-list',
     bound: 'subscriptions',
     phase: 1,
     resettable: true,
     redact: Object.freeze(['url', 'uri'])
-  }),
-  routingPresets: Object.freeze({
-    kind: 'routing-presets',
-    bound: 'routing',
-    phase: 1,
-    resettable: true
   }),
   // 二期（P2-7）：常用清洗/重命名开关
   enableDedupe: Object.freeze({ kind: 'boolean', bound: 'enableDedupe', phase: 2, resettable: true }),
@@ -92,7 +82,7 @@ const PROFILE_FORM_FIELDS = Object.freeze({
   strictRegionMatch: Object.freeze({ kind: 'boolean', bound: 'strictRegionMatch', phase: 2, resettable: true })
 });
 
-// 元数据自检：字段必须绑定到 scope: profile 的真实字段；路由预设顺序必须覆盖全部预设
+// 元数据自检：字段必须绑定到 scope: profile 的真实字段
 for (const [key, meta] of Object.entries(PROFILE_FORM_FIELDS)) {
   if (!meta || typeof meta !== 'object' || !PROFILE_FORM_KINDS.has(meta.kind)) {
     throw new Error(`[Profile] 表单字段 ${key} 的 kind 非法`);
@@ -107,14 +97,6 @@ for (const [key, meta] of Object.entries(PROFILE_FORM_FIELDS)) {
     throw new Error(`[Profile] 表单字段 ${key} 的 redact 必须是字符串数组`);
   }
 }
-{
-  const presetKeys = Object.keys(PRESET_DEFINITIONS).sort();
-  const ordered = [...PROFILE_ROUTING_PRESET_ORDER].sort();
-  if (presetKeys.length !== ordered.length || presetKeys.some((k, i) => k !== ordered[i])) {
-    throw new Error('[Profile] PROFILE_ROUTING_PRESET_ORDER 与 PRESET_DEFINITIONS 键集合不一致');
-  }
-}
-const PROFILE_ROUTING_PRESET_RANK = new Map(PROFILE_ROUTING_PRESET_ORDER.map((name, index) => [name, index]));
 
 /** 结构化表单/配置校验错误条目 */
 function profileError(code, errorPath, message) {
@@ -197,56 +179,6 @@ function cloneValue(value) {
   return value;
 }
 
-function readEffectiveRouting(current) {
-  if (Object.prototype.hasOwnProperty.call(current, 'routing')) {
-    if (!Array.isArray(current.routing)) {
-      throw new ProfileEditError([
-        profileError('invalid-config', 'routing', '当前配置的 routing 必须是数组，无法应用分流预设开关')
-      ]);
-    }
-    return cloneValue(current.routing);
-  }
-  return cloneValue(DEFAULT_ROUTING);
-}
-
-function setRoutingPresetEnabled(routing, preset, enabled) {
-  let lastIndex = -1;
-  for (let i = 0; i < routing.length; i++) {
-    const entry = routing[i];
-    if (isPlainObject(entry) && entry.preset === preset && entry.direction === undefined) {
-      lastIndex = i;
-    }
-  }
-  if (!enabled) {
-    if (lastIndex === -1) return false;
-    const entry = routing[lastIndex];
-    if (entry.disabled === true) return false;
-    entry.disabled = true;
-    return true;
-  }
-  if (lastIndex !== -1) {
-    const entry = routing[lastIndex];
-    if (entry.disabled === true) {
-      delete entry.disabled;
-      return true;
-    }
-    return false;
-  }
-  const newEntry = { preset };
-  const rank = PROFILE_ROUTING_PRESET_RANK.get(preset);
-  let insertAt = routing.length;
-  for (let i = 0; i < routing.length; i++) {
-    const entry = routing[i];
-    const other = isPlainObject(entry) ? entry.preset : undefined;
-    if (typeof other === 'string' && PROFILE_ROUTING_PRESET_RANK.has(other) && PROFILE_ROUTING_PRESET_RANK.get(other) > rank) {
-      insertAt = i;
-      break;
-    }
-  }
-  routing.splice(insertAt, 0, newEntry);
-  return true;
-}
-
 function validateFormValue(meta, key, value, errors) {
   if (meta.kind === 'boolean') {
     if (typeof value !== 'boolean') {
@@ -309,9 +241,6 @@ function applyProfilePatch(current, patch) {
   }
   const errors = [];
   const next = cloneValue(current);
-  let routingTouched = false;
-  let routingDirty = false;
-  let routing = null;
 
   for (const [key, value] of Object.entries(patch)) {
     if (value === undefined) continue;
@@ -339,62 +268,11 @@ function applyProfilePatch(current, patch) {
     }
 
     if (!validateFormValue(meta, key, value, errors)) continue;
-
-    if (meta.kind === 'routing-presets') {
-      if (!isPlainObject(value)) {
-        errors.push(profileError('invalid-type', key, `${key} 必须是「预设名 → 布尔值」对象`));
-        continue;
-      }
-      if (!routingTouched) {
-        try {
-          routing = readEffectiveRouting(current);
-        } catch (err) {
-          errors.push(...(toProfileEditError(err).errors));
-          routing = null;
-          routingTouched = true;
-          continue;
-        }
-        routingTouched = true;
-      }
-      if (!routing) continue;
-      for (const [preset, enabled] of Object.entries(value)) {
-        if (enabled === undefined) continue;
-        if (!Object.prototype.hasOwnProperty.call(PRESET_DEFINITIONS, preset)) {
-          errors.push(profileError('unknown-preset', `${key}.${preset}`, `未知分流预设「${preset}」`));
-          continue;
-        }
-        if (typeof enabled !== 'boolean') {
-          errors.push(profileError('invalid-type', `${key}.${preset}`, `${key}.${preset} 必须是布尔值`));
-          continue;
-        }
-        if (setRoutingPresetEnabled(routing, preset, enabled)) routingDirty = true;
-      }
-      continue;
-    }
-
     next[meta.bound] = cloneValue(value);
   }
 
   if (errors.length > 0) throw new ProfileEditError(errors);
-  if (routingTouched && routing && routingDirty) next.routing = routing;
   return next;
-}
-
-/** 从当前用户层配置推导每个分流预设的开关状态（缺省 routing 按默认表） */
-function getRoutingPresetSwitches(config) {
-  const source = isPlainObject(config) ? config : {};
-  const routing = Array.isArray(source.routing) ? source.routing : DEFAULT_ROUTING;
-  const state = {};
-  for (const preset of Object.keys(PRESET_DEFINITIONS)) {
-    let last = null;
-    for (const entry of routing) {
-      if (isPlainObject(entry) && entry.preset === preset && entry.direction === undefined) {
-        last = entry;
-      }
-    }
-    state[preset] = !!last && last.disabled !== true;
-  }
-  return state;
 }
 
 /**
@@ -425,7 +303,7 @@ function patchProfileConfigDocument(rawText, patch) {
     if (meta) affectedBounds.add(meta.bound);
   }
 
-  // 语义无变化（如空 patch、开关重置后与当前一致、重置不存在的 routing）时不重写原文，避免无谓改格式
+  // 语义无变化（如空 patch、写入值与当前一致）时不重写原文，避免无谓改格式
   let semanticChanged = false;
   for (const bound of affectedBounds) {
     const hadKey = Object.prototype.hasOwnProperty.call(current, bound);
@@ -1021,7 +899,6 @@ module.exports = {
   PROFILE_CACHE_MAX_ENTRIES,
   PROFILE_REDACT_PLACEHOLDER,
   PROFILE_FORM_FIELDS,
-  PROFILE_ROUTING_PRESET_ORDER,
   AUDIT_LOG_FILENAME,
   AUDIT_LOG_MAX_BYTES,
   AUDIT_LOG_KEEP_ROTATIONS,
@@ -1050,7 +927,6 @@ module.exports = {
   toProfileEditError,
   containsRedactedPlaceholder,
   applyProfilePatch,
-  getRoutingPresetSwitches,
   patchProfileConfigDocument,
   getFileSignature,
   getAuditLogPath,

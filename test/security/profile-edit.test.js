@@ -14,13 +14,11 @@ const {
 } = require('../../src/data');
 const {
   PROFILE_FORM_FIELDS,
-  PROFILE_ROUTING_PRESET_ORDER,
   PROFILE_REDACT_PLACEHOLDER,
   ProfileEditError,
   profileError,
   toProfileErrorPayload,
   applyProfilePatch,
-  getRoutingPresetSwitches,
   patchProfileConfigDocument,
   assertProfileConfigSafe
 } = require('../../src/config/profiles');
@@ -54,24 +52,19 @@ describe('【Security】Phase 2 自助表单契约与 patch (P2-1)', () => {
         assert.ok(!server.has(meta.bound), `${key} 不得绑定 server 字段`);
         assert.ok(registryKeys.has(meta.bound), `${key} 绑定的 ${meta.bound} 必须在 field-registry 中`);
         assert.ok(meta.phase === 1 || meta.phase === 2);
-        if (meta.kind !== 'routing-presets') {
-          assert.equal(meta.bound, key, `真实字段 ${key} 的 bound 必须指向自身`);
-        }
+        assert.equal(meta.bound, key, `真实字段 ${key} 的 bound 必须指向自身`);
       }
     });
 
-    it('一期纳管订阅与分流预设，二期包含常用清洗/重命名开关', () => {
+    it('一期纳管订阅，二期包含常用清洗/重命名开关；不提供 routing 开关式控件', () => {
       const phase1 = Object.entries(PROFILE_FORM_FIELDS).filter(([, m]) => m.phase === 1).map(([k]) => k);
-      assert.deepEqual(phase1.sort(), ['routingPresets', 'subscriptions']);
+      assert.deepEqual(phase1.sort(), ['subscriptions']);
       for (const key of ['enableDedupe', 'enableNodeSort', 'removeInfoNodes', 'enableNodeRename', 'renameTemplate']) {
         assert.equal(PROFILE_FORM_FIELDS[key]?.phase, 2, `${key} 应纳入二期清单`);
       }
       assert.deepEqual(PROFILE_FORM_FIELDS.subscriptions.redact, ['url', 'uri']);
-      assert.equal(PROFILE_FORM_FIELDS.routingPresets.bound, 'routing');
-      assert.deepEqual(
-        [...PROFILE_ROUTING_PRESET_ORDER].sort(),
-        ['ads', 'ai', 'bt', 'dev', 'domestic', 'download', 'final', 'game', 'process', 'quic', 'social', 'specialized', 'streaming', 'subscription', 'system']
-      );
+      assert.equal(Object.prototype.hasOwnProperty.call(PROFILE_FORM_FIELDS, 'routingPresets'), false);
+      assert.equal(Object.prototype.hasOwnProperty.call(PROFILE_FORM_FIELDS, 'routing'), false);
     });
 
     it('错误契约与 payload 形状固定', () => {
@@ -140,6 +133,12 @@ describe('【Security】Phase 2 自助表单契约与 patch (P2-1)', () => {
       assert.equal(findError(errors, 'unmanaged-field')?.path, 'groups');
       assert.ok(errors.some(e => e.code === 'unmanaged-field' && e.path === 'routing'));
       assert.equal(findError(errors, 'unknown-field')?.path, 'notAField');
+
+      const presetErrors = captureProfileEditError(() => applyProfilePatch({}, {
+        routingPresets: { ai: true }
+      }));
+      assert.equal(presetErrors[0].code, 'unknown-field');
+      assert.equal(presetErrors[0].path, 'routingPresets');
     });
 
     it('类型错误、非稳健 patch 入参被拒绝', () => {
@@ -168,94 +167,6 @@ describe('【Security】Phase 2 自助表单契约与 patch (P2-1)', () => {
         () => assertProfileConfigSafe({ subscriptions: [{ url: `https://${PROFILE_REDACT_PLACEHOLDER}` }] }),
         /打码占位符/
       );
-    });
-  });
-
-  describe('分流预设开关 routingPresets', () => {
-    it('缺省路由按默认表推导各预设状态', () => {
-      const state = getRoutingPresetSwitches({});
-      assert.equal(state.subscription, true);
-      assert.equal(state.ai, true);
-      assert.equal(state.streaming, true);
-      assert.equal(state.final, true);
-      assert.equal(state.social, false);
-      assert.equal(state.quic, false);
-      assert.equal(state.ads, false);
-      assert.equal(state.process, false);
-      assert.equal(Object.keys(state).length, 15);
-    });
-
-    it('关闭已有预设写 disabled，开启未出现预设按稳定顺序插入，保留自定义条目', () => {
-      const current = {
-        routing: [
-          { preset: 'subscription' },
-          { service: 'ad-block' },
-          { preset: 'ai' },
-          { preset: 'streaming', to: '流媒体组' },
-          { rule: 'DOMAIN,custom.example', to: 'DIRECT' },
-          { preset: 'game' },
-          { preset: 'final' }
-        ],
-        groups: [{ ref: 'ai' }]
-      };
-      const snapshot = JSON.parse(JSON.stringify(current));
-      const next = applyProfilePatch(current, { routingPresets: { ai: false, social: true, game: true } });
-
-      const aiEntry = next.routing.find(e => e.preset === 'ai');
-      assert.equal(aiEntry.disabled, true);
-      const socialIndex = next.routing.findIndex(e => e.preset === 'social');
-      const gameIndex = next.routing.findIndex(e => e.preset === 'game');
-      assert.ok(socialIndex > 0 && socialIndex < gameIndex, 'social 应插在 streaming 之后、game 之前');
-      assert.deepEqual(next.routing.find(e => e.preset === 'streaming'), { preset: 'streaming', to: '流媒体组' });
-      assert.ok(next.routing.some(e => e.rule === 'DOMAIN,custom.example'));
-      assert.deepEqual(next.groups, current.groups);
-      assert.deepEqual(current, snapshot, '不得修改入参');
-    });
-
-    it('缺省 routing 时不物化配置：开关与默认一致则不改 routing，变化时才生成覆盖表', () => {
-      const noop = applyProfilePatch({}, { routingPresets: { ai: true, quic: false } });
-      assert.equal(Object.prototype.hasOwnProperty.call(noop, 'routing'), false);
-
-      const disabled = applyProfilePatch({}, { routingPresets: { ai: false } });
-      assert.ok(Array.isArray(disabled.routing));
-      assert.equal(disabled.routing.find(e => e.preset === 'ai').disabled, true);
-      assert.equal(disabled.routing.find(e => e.preset === 'final').disabled, undefined);
-    });
-
-    it('重新开启预设移除 disabled；direction 限定条目不被开关误伤', () => {
-      const current = {
-        routing: [
-          { preset: 'ai', direction: 'split', to: '直连组' },
-          { preset: 'ai', disabled: true },
-          { preset: 'final' }
-        ]
-      };
-      const next = applyProfilePatch(current, { routingPresets: { ai: true } });
-      assert.equal(next.routing[0].to, '直连组');
-      assert.equal(next.routing[0].disabled, undefined);
-      assert.equal(Object.prototype.hasOwnProperty.call(next.routing[1], 'disabled'), false);
-      assert.deepEqual(current.routing[1], { preset: 'ai', disabled: true });
-    });
-
-    it('未知预设、非法开关类型、routing 非数组与 null 重置语义', () => {
-      let errors = captureProfileEditError(() => applyProfilePatch({}, { routingPresets: { nope: true } }));
-      assert.equal(errors[0].code, 'unknown-preset');
-      assert.equal(errors[0].path, 'routingPresets.nope');
-
-      errors = captureProfileEditError(() => applyProfilePatch({}, { routingPresets: { ai: 'yes' } }));
-      assert.equal(errors[0].code, 'invalid-type');
-
-      errors = captureProfileEditError(() => applyProfilePatch({}, { routingPresets: ['ai'] }));
-      assert.equal(errors[0].code, 'invalid-type');
-
-      errors = captureProfileEditError(() => applyProfilePatch({ routing: 'bad' }, { routingPresets: { ai: true } }));
-      assert.equal(errors[0].code, 'invalid-config');
-      assert.equal(errors[0].path, 'routing');
-
-      const current = { routing: [{ preset: 'ai', disabled: true }, { preset: 'final' }], pools: ['HK'] };
-      const reset = applyProfilePatch(current, { routingPresets: null });
-      assert.equal(Object.prototype.hasOwnProperty.call(reset, 'routing'), false);
-      assert.deepEqual(reset.pools, ['HK']);
     });
   });
 

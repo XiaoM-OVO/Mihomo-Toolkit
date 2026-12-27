@@ -110,7 +110,7 @@ src/
 │   ├── manage.js                 # `/manage` 自助管理面：会话/CSRF、字段 patch 保存、预览、健康、审计与备份
 │   ├── manage-static/            # `/manage` 静态前端（零构建、无内联脚本/样式）
 │   │   ├── index.html            # 登录页与基础设置 / 高级清洗 / 运行状态三页签外壳
-│   │   ├── app.js                # 原生 DOM 表单逻辑：订阅清单、分流预设、清洗开关、dirty patch 与预览
+│   │   ├── app.js                # 原生 DOM 表单逻辑：订阅清单、清洗开关、dirty patch 与预览
 │   │   └── app.css               # 响应式样式表
 │   └── server.js                 # 常驻 HTTP 订阅服务 (/sub, /healthz, /manage 挂载, 多租户运行时隔离)
 │

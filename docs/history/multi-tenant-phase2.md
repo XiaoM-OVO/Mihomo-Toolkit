@@ -14,9 +14,10 @@
 ### 契约与字段元数据
 
 - `src/config/profiles.js`：
-  - `PROFILE_FORM_FIELDS`：一期 `subscriptions`（`redact: ['url','uri']`）与 `routingPresets`（绑定 `routing`，预设开关在 `applyProfilePatch` 中按有效默认值物化，带 `direction` 的自定义条目原样保留）；二期 `enableDedupe`、`enableNodeSort`、`removeInfoNodes`、`enableNodeRename`、`renameTemplate`、`strictRegionMatch`。
+  - `PROFILE_FORM_FIELDS`：一期 `subscriptions`（`redact: ['url','uri']`）；二期 `enableDedupe`、`enableNodeSort`、`removeInfoNodes`、`enableNodeRename`、`renameTemplate`、`strictRegionMatch`。
+  - 分流预设开关（曾以绑定 `routing` 的 `routingPresets` 合成字段上线）已移除：`routing` 只按 DSL 表生效，布尔开关无法无损表达 `service` / `rule` / `direction` / `to`，默认表还用 `service: ad-block` / `service: telegram` 做部分启用，开关会造成「显示关闭但规则生效」的错位。`routing` 保持未纳管字段原样，直接编辑 profile 文件热重载，完整分流表编辑留到 Phase 3。
   - `applyProfilePatch` / `patchProfileConfigDocument`：三态 patch、归一化前语义校验、YAML Document 局部更新、语义无变化时不重写原文；错误契约 `{ ok: false, errors: [{ path, code, message }] }`。
-  - `getRoutingPresetSwitches`、`getFileSignature`（`mtimeMs:size:ino`）、`getAuditLogPath` / `appendAuditLog`（权限 600、大小上限、轮转）。
+  - `getFileSignature`（`mtimeMs:size:ino`）、`getAuditLogPath` / `appendAuditLog`（权限 600、大小上限、轮转）。
 - `src/pipeline/config-schema.js`：`validateProfileDraft` 对归一化副本复用 `assertProfileConfigSafe` + profile 加载归约与 schema 校验（不触网、不做 DNS），校验订阅配额与 URL 字面量。
 
 ### `/manage` 后端（`src/targets/manage.js`）
@@ -25,7 +26,7 @@
 - 会话与鉴权：`POST /manage/api/login`（token 仅放请求体）生成内存会话，下发 `HttpOnly; SameSite=Strict` Cookie；HTTPS / 显式 `publicOrigin` / 可信代理下使用 `Secure` 与 `__Host-mtk_session`，本地 loopback HTTP 使用 `mtk_session`；空闲 30 分钟 / 绝对 12 小时过期；`GET /manage/api/session` 恢复 CSRF token 与过期时间；`POST /manage/api/logout` 销毁会话。
 - 写操作防护：`POST`/`PUT` 强制同源 `Origin`/`Referer` 校验与 `X-CSRF-Token` 头；登录失败按 IP 限速（5 次/分钟，超限 429 + `Retry-After`）；写接口（`PUT` / `preview`）按 profile+IP 限速（30 次/分钟）；`/manage` 一律拒绝 `?token=` 查询串。
 - 会话绑定 `ProfileRuntime` 与 `tokenHash`：registry/配置热重载后 token 轮换、吊销、停用立即令旧会话 401；`server.js` 在路由 `/manage` 前触发 registry 变更检测，并将 profile 变更检测升级为 `mtimeMs:size:ino` 签名。
-- `GET /manage/api/profile`：返回纳管字段元数据（`doc`/类型/默认值/phase/redact）、预设清单、当前用户层配置与 `etag`；订阅 URL 默认打码，`reveal=1` 返回完整值并写 `profile_reveal` 审计（不记录取值）。
+- `GET /manage/api/profile`：返回纳管字段元数据（`doc`/类型/默认值/phase/redact）、当前用户层配置与 `etag`；订阅 URL 默认打码，`reveal=1` 返回完整值并写 `profile_reveal` 审计（不记录取值）。
 - `PUT /manage/api/profile`：必须携带 `If-Match`（缺失 428、过期 409 响应含当前 `ETag`）；`etag` 比对、patch、归一化校验、旧文件备份、原子写入、备份轮转（保留 5 版）与 `audit.jsonl` 追加均在同一个 per-profile 串行临界区内完成；写入后同步更新 `runtime.configState` 使 `/sub` 立即可见；错误按契约分流（未知/未纳管/打码值 400、server 字段 403、配置校验失败 422、过大 413）。
 - `POST /manage/api/profile/preview`：与保存共用同一套解析/patch/静态校验，不落盘、不触网、不触发构建；可选通过 `ProfileCache.peek` 非变更读取当前已保存配置的缓存摘要（不累加命中计数、不刷新 LRU，明确标注非草稿构建），无快照时提示保存后访问 `/sub`。
 - `GET /manage/api/profile/health`：仅返回本人 profile 的构建健康与缓存统计，不含其他租户信息。
@@ -39,7 +40,7 @@
 ### 静态前端（`src/targets/manage-static/`）
 
 - `index.html` + `app.js` + `app.css`：登录页 +「基础设置 / 高级清洗 / 运行状态」三页签；纯 DOM API 与 `textContent` 渲染（无 `innerHTML`、无内联脚本/样式，纯键盘可操作）。
-- 基础设置：订阅清单增删改/启停（默认显示打码 URL，需显式打开「显示完整链接」重新读取后才允许提交订阅数组）与分流预设开关（含全部恢复默认）；高级清洗：二期开关与重置；运行状态：本人健康快照与缓存统计；保存前可静态预览并按 `path` 展示错误；保存只提交 dirty 字段，自动携带 `X-CSRF-Token` 与 `If-Match`，遇 409 提示重新加载。
+- 基础设置：订阅清单增删改/启停（默认显示打码 URL，需显式打开「显示完整链接」重新读取后才允许提交订阅数组）与分流 DSL 说明（不提供开关式预设，`routing` 走配置文件热重载）；高级清洗：二期开关与重置；运行状态：本人健康快照与缓存统计；保存前可静态预览并按 `path` 展示错误；保存只提交 dirty 字段，自动携带 `X-CSRF-Token` 与 `If-Match`，遇 409 提示重新加载。
 
 ## 测试与门禁
 

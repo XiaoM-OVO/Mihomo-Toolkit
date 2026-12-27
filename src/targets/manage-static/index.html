@@ -60,13 +60,11 @@
           </div>
         </section>
 
-        <section class="card" aria-labelledby="presets-title">
+        <section class="card" aria-labelledby="routing-title">
           <div class="section-head">
-            <h2 id="presets-title">分流策略预设</h2>
-            <button id="reset-presets" class="btn btn-small" type="button">全部恢复默认</button>
+            <h2 id="routing-title">分流策略</h2>
           </div>
-          <p class="muted">按需开启或关闭各类分流规则；关闭后对应规则会走兜底策略。</p>
-          <div id="routing-presets" class="preset-grid"></div>
+          <p class="muted">分流规则只按 <code>routing</code> DSL 生效（表里出现即生效、没写就没有），本页不提供开关式预设，避免与单服务、自定义规则、方向限定条目产生语义冲突。请直接编辑本人的 profile 配置文件（保存后自动热重载）；完整分流表的图形化编辑留到 Phase 3。</p>
         </section>
       </div>
 

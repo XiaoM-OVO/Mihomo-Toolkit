@@ -12,12 +12,10 @@
     profile: null,
     fields: [],
     fieldByKey: new Map(),
-    presets: [],
     etag: '',
     revealed: false,
     baseManaged: {},
     model: {},
-    resetPresets: false,
     busy: false,
     activeTab: 'basic'
   };
@@ -44,8 +42,6 @@
     subscriptionsHint: qs('subscriptions-hint'),
     subscriptionsList: qs('subscriptions-list'),
     addSubscription: qs('add-subscription'),
-    resetPresets: qs('reset-presets'),
-    routingPresets: qs('routing-presets'),
     advancedFields: qs('advanced-fields'),
     healthContent: qs('health-content'),
     refreshHealth: qs('refresh-health'),
@@ -240,20 +236,15 @@
     if (field.kind === 'subscription-list') {
       return Array.isArray(raw) ? cloneData(raw) : [];
     }
-    if (field.kind === 'routing-presets') {
-      return raw && typeof raw === 'object' && !Array.isArray(raw) ? cloneData(raw) : {};
-    }
     return raw === undefined ? null : cloneData(raw);
   }
 
   function initModel(data) {
     state.fields = Array.isArray(data.fields) ? data.fields : [];
     state.fieldByKey = new Map(state.fields.map((field) => [field.key, field]));
-    state.presets = Array.isArray(data.presets) ? data.presets : [];
     state.etag = typeof data.etag === 'string' ? data.etag : '';
     state.profile = data.profile && typeof data.profile === 'object' ? data.profile : null;
     state.revealed = data.revealed === true;
-    state.resetPresets = false;
 
     const managed = data.managed && typeof data.managed === 'object' ? data.managed : {};
     state.baseManaged = {};
@@ -278,14 +269,6 @@
         const base = state.baseManaged[key] || [];
         const current = state.model[key] || [];
         if (JSON.stringify(current) !== JSON.stringify(base)) dirty.push(key);
-      } else if (field.kind === 'routing-presets') {
-        if (state.resetPresets) {
-          dirty.push(key);
-          continue;
-        }
-        const base = state.baseManaged[key] || {};
-        const current = state.model[key] || {};
-        if (JSON.stringify(current) !== JSON.stringify(base)) dirty.push(key);
       } else if (state.model[key] !== state.baseManaged[key]) {
         dirty.push(key);
       }
@@ -301,21 +284,6 @@
       if (!field) continue;
       if (field.kind === 'subscription-list') {
         patch[key] = cloneData(state.model[key]);
-      } else if (field.kind === 'routing-presets') {
-        if (state.resetPresets) {
-          patch[key] = null;
-          continue;
-        }
-        const base = state.baseManaged[key] || {};
-        const current = state.model[key] || {};
-        const diff = {};
-        for (const preset of Object.keys(current)) {
-          if (current[preset] !== base[preset]) diff[preset] = current[preset];
-        }
-        for (const preset of Object.keys(base)) {
-          if (!Object.prototype.hasOwnProperty.call(current, preset)) diff[preset] = false;
-        }
-        if (Object.keys(diff).length > 0) patch[key] = diff;
       } else {
         patch[key] = state.model[key];
       }
@@ -488,51 +456,11 @@
     });
   }
 
-  // ─── 渲染：分流预设 ───────────────────────────────────────────────────────
-
-  function renderPresets() {
-    const routingField = state.fieldByKey.get('routingPresets');
-    if (!routingField) {
-      dom.routingPresets.appendChild(el('p', { className: 'muted', text: '当前版本不支持分流预设编辑。' }));
-      return;
-    }
-    clearNode(dom.routingPresets);
-    const model = state.model.routingPresets || {};
-    dom.resetPresets.textContent = state.resetPresets ? '取消恢复默认' : '全部恢复默认';
-    dom.resetPresets.disabled = state.busy;
-
-    if (state.resetPresets) {
-      dom.routingPresets.appendChild(el('p', {
-        className: 'muted',
-        text: '已选择恢复默认分流策略，保存后生效；取消可继续单独调整。'
-      }));
-    }
-
-    for (const preset of state.presets) {
-      const checkbox = el('input', {
-        type: 'checkbox',
-        id: `preset-${preset.key}`,
-        checked: model[preset.key] !== false,
-        disabled: state.busy || state.resetPresets,
-        dataset: { presetKey: preset.key }
-      });
-      const item = el('div', { className: 'preset-item' }, [
-        el('label', { className: 'checkbox-row', for: `preset-${preset.key}` }, [
-          checkbox,
-          el('span', { text: preset.label || preset.key })
-        ]),
-        el('span', { className: 'preset-key', text: preset.key })
-      ]);
-      if (state.resetPresets) checkbox.checked = false;
-      dom.routingPresets.appendChild(item);
-    }
-  }
-
   // ─── 渲染：高级清洗字段 ───────────────────────────────────────────────────
 
   function renderAdvanced() {
     clearNode(dom.advancedFields);
-    const scalarFields = state.fields.filter((field) => field.kind !== 'subscription-list' && field.kind !== 'routing-presets');
+    const scalarFields = state.fields.filter((field) => field.kind !== 'subscription-list');
     if (scalarFields.length === 0) {
       dom.advancedFields.appendChild(el('p', { className: 'muted', text: '没有可编辑的高级选项。' }));
       return;
@@ -613,7 +541,6 @@
   function renderAll() {
     renderProfileHeader();
     renderSubscriptions();
-    renderPresets();
     renderAdvanced();
     updateDirtyIndicator();
     setBusy(state.busy);
@@ -868,30 +795,6 @@
     updateDirtyIndicator();
   }
 
-  function handlePresetChange(event) {
-    const target = event.target;
-    if (!target || !target.dataset || !target.dataset.presetKey) return;
-    if (state.resetPresets || state.busy) return;
-    const key = target.dataset.presetKey;
-    if (!state.model.routingPresets || typeof state.model.routingPresets !== 'object') {
-      state.model.routingPresets = {};
-    }
-    state.model.routingPresets[key] = target.checked === true;
-    updateDirtyIndicator();
-  }
-
-  function handleResetPresets() {
-    if (state.busy) return;
-    const hadReset = state.resetPresets;
-    if (hadReset) {
-      state.resetPresets = false;
-    } else {
-      state.resetPresets = true;
-    }
-    renderPresets();
-    updateDirtyIndicator();
-  }
-
   function handleAdvancedInput(event) {
     const target = event.target;
     if (!target || !target.dataset || !target.dataset.fieldKey) return;
@@ -986,8 +889,6 @@
   dom.subscriptionsList.addEventListener('change', handleSubscriptionEvent);
   dom.subscriptionsList.addEventListener('click', handleSubscriptionEvent);
   dom.addSubscription.addEventListener('click', handleAddSubscription);
-  dom.routingPresets.addEventListener('change', handlePresetChange);
-  dom.resetPresets.addEventListener('click', handleResetPresets);
   dom.advancedFields.addEventListener('change', handleAdvancedInput);
   dom.advancedFields.addEventListener('input', handleAdvancedInput);
   dom.advancedFields.addEventListener('click', handleAdvancedClick);

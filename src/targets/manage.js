@@ -34,7 +34,6 @@ const {
   toProfileEditError,
   parseProfileConfigContent,
   patchProfileConfigDocument,
-  getRoutingPresetSwitches,
   getFileSignature,
   getProfilesRoot,
   atomicWriteFile,
@@ -42,7 +41,6 @@ const {
   hashToken
 } = require('../config/profiles');
 const { FIELDS } = require('../data');
-const { PRESET_DEFINITIONS } = require('../data/default-routing');
 const { validateProfileDraft } = require('../pipeline/config-schema');
 const { buildProfileCacheKey, getProfileCacheStats } = require('../pipeline/engine');
 const { normalizeCacheDurations } = require('../io/cache');
@@ -81,12 +79,6 @@ const MANAGE_CSP = [
 ].join('; ');
 
 const FIELD_BY_KEY = new Map(FIELDS.map(field => [field.key, field]));
-const PRESET_META = Object.freeze(
-  Object.keys(PRESET_DEFINITIONS).map(key => Object.freeze({
-    key,
-    label: PRESET_DEFINITIONS[key]?.label || key
-  }))
-);
 
 const STATIC_ASSETS = new Map([
   ['/manage', { file: 'index.html', contentType: 'text/html; charset=utf-8' }],
@@ -700,10 +692,6 @@ function buildManagedValues(config, reveal) {
   const viewSource = reveal ? cloneValue(config) : maskProfileConfig(config);
   const managed = {};
   for (const [key, meta] of Object.entries(PROFILE_FORM_FIELDS)) {
-    if (key === 'routingPresets') {
-      managed[key] = getRoutingPresetSwitches(config);
-      continue;
-    }
     if (meta.kind === 'subscription-list') {
       const list = viewSource[meta.bound];
       managed[key] = Array.isArray(list) ? cloneValue(list) : [];
@@ -978,7 +966,6 @@ function handleGetProfile(ctx, reqUrl, res, settings, auth, clientIp) {
       }
     },
     fields: buildManagedFieldMetadata(),
-    presets: PRESET_META,
     redactPlaceholder: PROFILE_REDACT_PLACEHOLDER,
     config,
     managed
