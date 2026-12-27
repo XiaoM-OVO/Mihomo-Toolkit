@@ -19,6 +19,7 @@ const path = require('path');
 const crypto = require('crypto');
 const yaml = require('yaml');
 const { PROFILE_SCOPE_FIELDS, SERVER_SCOPE_FIELDS, INLINE_URI_SCHEMES } = require('../data');
+const { PRESET_DEFINITIONS, DEFAULT_ROUTING } = require('../data/default-routing');
 
 /** Profile id 白名单正则：小写字母/数字/下划线/短横线，长度 1-32 */
 const PROFILE_ID_PATTERN = /^[a-z0-9_-]{1,32}$/;
@@ -42,6 +43,457 @@ const PROFILE_CACHE_MAX_ENTRIES = 16;
 const PROFILE_ALLOWED_KEY_SET = new Set(PROFILE_SCOPE_FIELDS);
 const SERVER_SCOPE_KEY_SET = new Set(SERVER_SCOPE_FIELDS);
 const INLINE_URI_SCHEME_SET = new Set(INLINE_URI_SCHEMES);
+
+/** 打码占位符：GET 打码响应与 PUT 回写拒绝共用，避免把展示用占位值写进配置 */
+const PROFILE_REDACT_PLACEHOLDER = '***REDACTED***';
+
+/** 分流预设开关的稳定展示/插入顺序（必须与 PRESET_DEFINITIONS 键集合一致） */
+const PROFILE_ROUTING_PRESET_ORDER = Object.freeze([
+  'subscription', 'quic', 'ads', 'ai', 'streaming', 'social', 'game', 'dev',
+  'specialized', 'system', 'process', 'bt', 'download', 'domestic', 'final'
+]);
+
+/** 纳管字段的合法控件类型 */
+const PROFILE_FORM_KINDS = new Set([
+  'subscription-list',
+  'routing-presets',
+  'boolean',
+  'string',
+  'string[]'
+]);
+
+/**
+ * Phase 2 自助表单纳管字段清单（`表单 key → { kind, bound, phase, resettable?, redact? }`）。
+ * 与 `field-registry` 的字段声明解耦：这里只冻结「表单可以写哪些字段、用什么控件」，
+ * 字段说明/类型投影仍来自 field-registry；未列入本表的 `scope: profile` 字段一律拒绝写入。
+ * `bound` 指向实际写入 config 文件的顶层字段；`routingPresets` 是绑定 `routing` 的合成开关。
+ */
+const PROFILE_FORM_FIELDS = Object.freeze({
+  // 一期：订阅清单 + 分流预设开关
+  subscriptions: Object.freeze({
+    kind: 'subscription-list',
+    bound: 'subscriptions',
+    phase: 1,
+    resettable: true,
+    redact: Object.freeze(['url', 'uri'])
+  }),
+  routingPresets: Object.freeze({
+    kind: 'routing-presets',
+    bound: 'routing',
+    phase: 1,
+    resettable: true
+  }),
+  // 二期（P2-7）：常用清洗/重命名开关
+  enableDedupe: Object.freeze({ kind: 'boolean', bound: 'enableDedupe', phase: 2, resettable: true }),
+  enableNodeSort: Object.freeze({ kind: 'boolean', bound: 'enableNodeSort', phase: 2, resettable: true }),
+  removeInfoNodes: Object.freeze({ kind: 'boolean', bound: 'removeInfoNodes', phase: 2, resettable: true }),
+  enableNodeRename: Object.freeze({ kind: 'boolean', bound: 'enableNodeRename', phase: 2, resettable: true }),
+  renameTemplate: Object.freeze({ kind: 'string', bound: 'renameTemplate', phase: 2, resettable: true }),
+  strictRegionMatch: Object.freeze({ kind: 'boolean', bound: 'strictRegionMatch', phase: 2, resettable: true })
+});
+
+// 元数据自检：字段必须绑定到 scope: profile 的真实字段；路由预设顺序必须覆盖全部预设
+for (const [key, meta] of Object.entries(PROFILE_FORM_FIELDS)) {
+  if (!meta || typeof meta !== 'object' || !PROFILE_FORM_KINDS.has(meta.kind)) {
+    throw new Error(`[Profile] 表单字段 ${key} 的 kind 非法`);
+  }
+  if (typeof meta.bound !== 'string' || !PROFILE_ALLOWED_KEY_SET.has(meta.bound)) {
+    throw new Error(`[Profile] 表单字段 ${key} 绑定的 ${meta.bound} 不属于 scope: profile`);
+  }
+  if (meta.phase !== 1 && meta.phase !== 2) {
+    throw new Error(`[Profile] 表单字段 ${key} 的 phase 必须是 1 或 2`);
+  }
+  if (meta.redact !== undefined && (!Array.isArray(meta.redact) || meta.redact.some(k => typeof k !== 'string'))) {
+    throw new Error(`[Profile] 表单字段 ${key} 的 redact 必须是字符串数组`);
+  }
+}
+{
+  const presetKeys = Object.keys(PRESET_DEFINITIONS).sort();
+  const ordered = [...PROFILE_ROUTING_PRESET_ORDER].sort();
+  if (presetKeys.length !== ordered.length || presetKeys.some((k, i) => k !== ordered[i])) {
+    throw new Error('[Profile] PROFILE_ROUTING_PRESET_ORDER 与 PRESET_DEFINITIONS 键集合不一致');
+  }
+}
+const PROFILE_ROUTING_PRESET_RANK = new Map(PROFILE_ROUTING_PRESET_ORDER.map((name, index) => [name, index]));
+
+/** 结构化表单/配置校验错误条目 */
+function profileError(code, errorPath, message) {
+  return { path: String(errorPath), code: String(code), message: String(message) };
+}
+
+/** 带 `errors: [{ path, code, message }]` 的统一错误对象 */
+class ProfileEditError extends Error {
+  constructor(errors) {
+    const list = (Array.isArray(errors) ? errors : [errors]).filter(Boolean);
+    super(list.map(item => item.message).join('; ') || '[Profile] 配置校验失败');
+    this.name = 'ProfileEditError';
+    this.errors = list;
+  }
+}
+
+/** 响应错误契约：`{ ok: false, errors: [{ path, code, message }] }` */
+function toProfileErrorPayload(errorOrErrors) {
+  let errors;
+  if (errorOrErrors && Array.isArray(errorOrErrors.errors)) {
+    errors = errorOrErrors.errors;
+  } else if (Array.isArray(errorOrErrors)) {
+    errors = errorOrErrors;
+  } else {
+    const message = errorOrErrors && errorOrErrors.message ? errorOrErrors.message : String(errorOrErrors);
+    errors = [profileError('invalid-config', 'config', message)];
+  }
+  return { ok: false, errors };
+}
+
+/** 从既有校验异常推断 `{ path, code, message }` */
+function inferProfileError(err, fallback = { path: 'config', code: 'invalid-config' }) {
+  if (err instanceof ProfileEditError) return err;
+  const message = err && err.message ? err.message : String(err);
+  let code = fallback.code || 'invalid-config';
+  if (/服务端级字段|scope: server/.test(message)) code = 'server-field';
+  else if (/打码占位符/.test(message)) code = 'masked-value';
+  else if (/未知字段/.test(message)) code = 'unknown-field';
+  else if (/超过配额/.test(message)) code = 'quota-exceeded';
+
+  let errorPath = fallback.path || 'config';
+  const quoted = /字段\s+`([^`]+)`/.exec(message) || /字段\s+「([^」]+)」/.exec(message);
+  if (quoted) {
+    errorPath = quoted[1];
+  } else {
+    const knownField = /(?:^|\[(?:Profile|Config)\]\s+)((?:subscriptions|routing|groups|pools|exemptGroups)(?:\[\d+\])?(?:\.[A-Za-z0-9_-]+)*)/.exec(message)
+      || /^((?:subscriptions|routing|groups|pools|exemptGroups)(?:\[\d+\])?(?:\.[A-Za-z0-9_-]+)*)/.exec(message)
+      || /\[(?:Profile|Config)\]\s+([A-Za-z_][A-Za-z0-9_]*)(?=[:.\s])/.exec(message);
+    if (knownField) errorPath = knownField[1];
+  }
+  return profileError(code, errorPath, message);
+}
+
+/** 将任意校验异常包装为 ProfileEditError */
+function toProfileEditError(err, fallback) {
+  if (err instanceof ProfileEditError) return err;
+  const info = inferProfileError(err, fallback);
+  return new ProfileEditError([info]);
+}
+
+/** 判断字符串是否含打码占位符（含历史 `https://***` 形态，大小写不敏感） */
+function containsRedactedPlaceholder(value) {
+  if (typeof value !== 'string') return false;
+  const lower = value.toLowerCase();
+  if (lower.includes('***redacted***') || lower.includes('***redacted')) return true;
+  return /^\s*(?:https?:\/\/)?\*{3,}(?:\/|\s*$)/i.test(value);
+}
+
+function isPlainObject(value) {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function cloneValue(value) {
+  if (Array.isArray(value)) return value.map(cloneValue);
+  if (isPlainObject(value)) {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = cloneValue(v);
+    return out;
+  }
+  return value;
+}
+
+function readEffectiveRouting(current) {
+  if (Object.prototype.hasOwnProperty.call(current, 'routing')) {
+    if (!Array.isArray(current.routing)) {
+      throw new ProfileEditError([
+        profileError('invalid-config', 'routing', '当前配置的 routing 必须是数组，无法应用分流预设开关')
+      ]);
+    }
+    return cloneValue(current.routing);
+  }
+  return cloneValue(DEFAULT_ROUTING);
+}
+
+function setRoutingPresetEnabled(routing, preset, enabled) {
+  let lastIndex = -1;
+  for (let i = 0; i < routing.length; i++) {
+    const entry = routing[i];
+    if (isPlainObject(entry) && entry.preset === preset && entry.direction === undefined) {
+      lastIndex = i;
+    }
+  }
+  if (!enabled) {
+    if (lastIndex === -1) return false;
+    const entry = routing[lastIndex];
+    if (entry.disabled === true) return false;
+    entry.disabled = true;
+    return true;
+  }
+  if (lastIndex !== -1) {
+    const entry = routing[lastIndex];
+    if (entry.disabled === true) {
+      delete entry.disabled;
+      return true;
+    }
+    return false;
+  }
+  const newEntry = { preset };
+  const rank = PROFILE_ROUTING_PRESET_RANK.get(preset);
+  let insertAt = routing.length;
+  for (let i = 0; i < routing.length; i++) {
+    const entry = routing[i];
+    const other = isPlainObject(entry) ? entry.preset : undefined;
+    if (typeof other === 'string' && PROFILE_ROUTING_PRESET_RANK.has(other) && PROFILE_ROUTING_PRESET_RANK.get(other) > rank) {
+      insertAt = i;
+      break;
+    }
+  }
+  routing.splice(insertAt, 0, newEntry);
+  return true;
+}
+
+function validateFormValue(meta, key, value, errors) {
+  if (meta.kind === 'boolean') {
+    if (typeof value !== 'boolean') {
+      errors.push(profileError('invalid-type', key, `${key} 必须是布尔值`));
+      return false;
+    }
+    return true;
+  }
+  if (meta.kind === 'string') {
+    if (typeof value !== 'string') {
+      errors.push(profileError('invalid-type', key, `${key} 必须是字符串`));
+      return false;
+    }
+    return true;
+  }
+  if (meta.kind === 'string[]') {
+    if (!Array.isArray(value) || value.some(item => typeof item !== 'string')) {
+      errors.push(profileError('invalid-type', key, `${key} 必须是字符串数组`));
+      return false;
+    }
+    return true;
+  }
+  if (meta.kind === 'subscription-list') {
+    if (!Array.isArray(value)) {
+      errors.push(profileError('invalid-type', key, `${key} 必须是订阅条目数组`));
+      return false;
+    }
+    value.forEach((item, index) => {
+      if (!isPlainObject(item)) {
+        errors.push(profileError('invalid-type', `${key}[${index}]`, `${key}[${index}] 必须是对象`));
+        return;
+      }
+      for (const prop of meta.redact || []) {
+        if (containsRedactedPlaceholder(item[prop])) {
+          errors.push(profileError('masked-value', `${key}[${index}].${prop}`,
+            `${key}[${index}].${prop} 含打码占位符，不能回写配置`));
+        }
+      }
+    });
+    return true;
+  }
+  return true;
+}
+
+/**
+ * 按 Phase 2 纳管字段清单把结构化 patch 合并进当前用户层配置（纯函数，不修改入参）。
+ * 三态语义：字段未出现=保持原值；出现=覆盖；null=删除键回退默认（需 resettable）；
+ * 数组字段空数组=显式清空，null=删除键。
+ * 未知字段 / 未纳管 profile 字段 / server 字段按契约拒绝；打码占位符拒绝回写。
+ * @param {object} current 当前原始用户层配置对象
+ * @param {object} patch 表单 patch 对象
+ * @returns {object} 合并后的新配置对象
+ */
+function applyProfilePatch(current, patch) {
+  if (!isPlainObject(current)) {
+    throw new ProfileEditError([profileError('invalid-config', 'config', '当前用户层配置必须是对象')]);
+  }
+  if (!isPlainObject(patch)) {
+    throw new ProfileEditError([profileError('invalid-patch', 'patch', 'patch 必须是对象')]);
+  }
+  const errors = [];
+  const next = cloneValue(current);
+  let routingTouched = false;
+  let routingDirty = false;
+  let routing = null;
+
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === undefined) continue;
+    const meta = Object.prototype.hasOwnProperty.call(PROFILE_FORM_FIELDS, key)
+      ? PROFILE_FORM_FIELDS[key]
+      : null;
+    if (!meta) {
+      if (SERVER_SCOPE_KEY_SET.has(key)) {
+        errors.push(profileError('server-field', key, `字段 ${key} 属于服务端级字段（scope: server），禁止通过表单写入`));
+      } else if (PROFILE_ALLOWED_KEY_SET.has(key)) {
+        errors.push(profileError('unmanaged-field', key, `字段 ${key} 未纳入 Phase 2 自助表单，禁止通过 patch 写入`));
+      } else {
+        errors.push(profileError('unknown-field', key, `未知字段 ${key}：不在纳管表单字段清单中`));
+      }
+      continue;
+    }
+
+    if (value === null) {
+      if (meta.resettable !== true) {
+        errors.push(profileError('invalid-value', key, `字段 ${key} 不允许通过 null 重置`));
+        continue;
+      }
+      delete next[meta.bound];
+      continue;
+    }
+
+    if (!validateFormValue(meta, key, value, errors)) continue;
+
+    if (meta.kind === 'routing-presets') {
+      if (!isPlainObject(value)) {
+        errors.push(profileError('invalid-type', key, `${key} 必须是「预设名 → 布尔值」对象`));
+        continue;
+      }
+      if (!routingTouched) {
+        try {
+          routing = readEffectiveRouting(current);
+        } catch (err) {
+          errors.push(...(toProfileEditError(err).errors));
+          routing = null;
+          routingTouched = true;
+          continue;
+        }
+        routingTouched = true;
+      }
+      if (!routing) continue;
+      for (const [preset, enabled] of Object.entries(value)) {
+        if (enabled === undefined) continue;
+        if (!Object.prototype.hasOwnProperty.call(PRESET_DEFINITIONS, preset)) {
+          errors.push(profileError('unknown-preset', `${key}.${preset}`, `未知分流预设「${preset}」`));
+          continue;
+        }
+        if (typeof enabled !== 'boolean') {
+          errors.push(profileError('invalid-type', `${key}.${preset}`, `${key}.${preset} 必须是布尔值`));
+          continue;
+        }
+        if (setRoutingPresetEnabled(routing, preset, enabled)) routingDirty = true;
+      }
+      continue;
+    }
+
+    next[meta.bound] = cloneValue(value);
+  }
+
+  if (errors.length > 0) throw new ProfileEditError(errors);
+  if (routingTouched && routing && routingDirty) next.routing = routing;
+  return next;
+}
+
+/** 从当前用户层配置推导每个分流预设的开关状态（缺省 routing 按默认表） */
+function getRoutingPresetSwitches(config) {
+  const source = isPlainObject(config) ? config : {};
+  const routing = Array.isArray(source.routing) ? source.routing : DEFAULT_ROUTING;
+  const state = {};
+  for (const preset of Object.keys(PRESET_DEFINITIONS)) {
+    let last = null;
+    for (const entry of routing) {
+      if (isPlainObject(entry) && entry.preset === preset && entry.direction === undefined) {
+        last = entry;
+      }
+    }
+    state[preset] = !!last && last.disabled !== true;
+  }
+  return state;
+}
+
+/**
+ * 对 YAML 原文做 Document API 局部更新：只改 patch 涉及到的绑定顶层字段，
+ * 保留其余字段/注释/顺序；返回 `{ text, config }`。不写盘、不做 schema 校验。
+ */
+function patchProfileConfigDocument(rawText, patch) {
+  const text = rawText === undefined || rawText === null ? '' : String(rawText);
+  let parsed;
+  try {
+    parsed = text.trim() ? yaml.parse(text) : {};
+  } catch (err) {
+    throw new ProfileEditError([profileError('invalid-config', 'config', `用户层配置解析失败：${err.message}`)]);
+  }
+  if (parsed === null || parsed === undefined) parsed = {};
+  let current;
+  try {
+    current = assertProfileConfigSafe(parsed);
+  } catch (err) {
+    throw toProfileEditError(err);
+  }
+  const next = applyProfilePatch(current, patch);
+
+  const affectedBounds = new Set();
+  for (const [key, value] of Object.entries(patch || {})) {
+    if (value === undefined) continue;
+    const meta = PROFILE_FORM_FIELDS[key];
+    if (meta) affectedBounds.add(meta.bound);
+  }
+
+  // 语义无变化（如空 patch、开关重置后与当前一致、重置不存在的 routing）时不重写原文，避免无谓改格式
+  let semanticChanged = false;
+  for (const bound of affectedBounds) {
+    const hadKey = Object.prototype.hasOwnProperty.call(current, bound);
+    const hasKey = Object.prototype.hasOwnProperty.call(next, bound);
+    if (hadKey !== hasKey) {
+      semanticChanged = true;
+      break;
+    }
+    if (hadKey && JSON.stringify(current[bound]) !== JSON.stringify(next[bound])) {
+      semanticChanged = true;
+      break;
+    }
+  }
+
+  if (!semanticChanged) {
+    return { text, config: current };
+  }
+
+  let doc;
+  try {
+    doc = yaml.parseDocument(text);
+  } catch (err) {
+    throw new ProfileEditError([profileError('invalid-config', 'config', `用户层配置解析失败：${err.message}`)]);
+  }
+  if (doc.contents === null || doc.contents === undefined) {
+    doc.contents = doc.createNode({});
+  }
+  if (!yaml.isMap(doc.contents)) {
+    throw new ProfileEditError([profileError('invalid-config', 'config', '用户层配置顶层必须是对象')]);
+  }
+  for (const bound of affectedBounds) {
+    if (Object.prototype.hasOwnProperty.call(next, bound)) {
+      doc.set(bound, next[bound]);
+    } else {
+      deleteDocumentKeyPreservingComments(doc, bound);
+    }
+  }
+  return {
+    text: doc.toString({ flowCollectionPadding: false, lineWidth: 0 }),
+    config: next
+  };
+}
+
+/**
+ * 删除顶层 key 时尽量保留其前置注释：转挂到下一个 key（无下一个则提升为文档头注释）。
+ * YAML 库默认会把 commentBefore 随节点一并删除，这里避免「删字段丢整段注释」。
+ */
+function deleteDocumentKeyPreservingComments(doc, key) {
+  const map = doc.contents;
+  if (!yaml.isMap(map)) {
+    doc.delete(key);
+    return;
+  }
+  const index = map.items.findIndex(pair => pair && pair.key && pair.key.value === key);
+  if (index === -1) return;
+  const pair = map.items[index];
+  const leading = pair.key && pair.key.commentBefore;
+  doc.delete(key);
+  if (!leading) return;
+  const nextPair = map.items[index];
+  if (nextPair && nextPair.key) {
+    nextPair.key.commentBefore = nextPair.key.commentBefore
+      ? `${leading}\n${nextPair.key.commentBefore}`
+      : leading;
+    return;
+  }
+  doc.commentBefore = doc.commentBefore ? `${leading}\n${doc.commentBefore}` : leading;
+}
 
 /** 生成新 token：mtk_ + 32 字节随机 (base64url) */
 function generateToken() {
@@ -371,6 +823,9 @@ function assertProfileConfigSafe(config, options = {}) {
         if (typeof sub.url !== 'string' || !sub.url.trim()) {
           throw new Error(`[Profile] subscriptions[${index}].url 必须是非空字符串`);
         }
+        if (containsRedactedPlaceholder(sub.url)) {
+          throw new Error(`[Profile] subscriptions[${index}].url 含打码占位符，禁止写入用户层配置`);
+        }
         let parsed;
         try {
           parsed = new URL(sub.url.trim());
@@ -384,6 +839,9 @@ function assertProfileConfigSafe(config, options = {}) {
       if (sub.uri !== undefined) {
         if (typeof sub.uri !== 'string' || !sub.uri.trim()) {
           throw new Error(`[Profile] subscriptions[${index}].uri 必须是非空字符串`);
+        }
+        if (containsRedactedPlaceholder(sub.uri)) {
+          throw new Error(`[Profile] subscriptions[${index}].uri 含打码占位符，禁止写入用户层配置`);
         }
         const matched = /^([a-z][a-z0-9+.-]*):/i.exec(sub.uri.trim());
         if (matched && !INLINE_URI_SCHEME_SET.has(matched[1].toLowerCase())) {
@@ -462,6 +920,98 @@ function writeProfileConfigFile(filePath, config) {
   atomicWriteFile(filePath, `${header}${yaml.stringify(safe)}`, { mode: 0o600 });
 }
 
+// ─── 变更检测签名与审计日志 ─────────────────────────────────────────────────
+
+/** 审计日志文件名 / 默认大小上限（1 MiB） / 轮转保留份数 */
+const AUDIT_LOG_FILENAME = 'audit.jsonl';
+const AUDIT_LOG_MAX_BYTES = 1024 * 1024;
+const AUDIT_LOG_KEEP_ROTATIONS = 3;
+
+/**
+ * 配置/文件变更签名：mtimeMs + size + ino。
+ * 原子 rename 会换 inode，即便同一毫秒、同长度连续保存也能被检测到。
+ * @param {fs.Stats} stat
+ * @returns {string}
+ */
+function getFileSignature(stat) {
+  const ino = stat && typeof stat.ino === 'number' && Number.isFinite(stat.ino) ? stat.ino : 0;
+  const mtime = stat && typeof stat.mtimeMs === 'number' ? stat.mtimeMs : 0;
+  const size = stat && typeof stat.size === 'number' ? stat.size : 0;
+  return `${mtime}:${size}:${ino}`;
+}
+
+function getAuditLogPath(profilesDir) {
+  return path.join(path.resolve(profilesDir), AUDIT_LOG_FILENAME);
+}
+
+/** 审计日志轮转：audit.jsonl -> .1 -> .2 ...，保留 keep 份 */
+function rotateAuditLog(logPath, keep) {
+  if (keep <= 0) {
+    try { fs.unlinkSync(logPath); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+    return;
+  }
+  for (let i = keep; i >= 1; i--) {
+    const dest = `${logPath}.${i}`;
+    if (i === keep) {
+      try { fs.unlinkSync(dest); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+    }
+    const src = i === 1 ? logPath : `${logPath}.${i - 1}`;
+    try {
+      fs.renameSync(src, dest);
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+  }
+}
+
+/**
+ * 追加一条审计记录（JSONL，权限 600，带大小上限与轮转）。
+ * 调用方只传入动作/字段名/结果/脱敏地址等元数据，**严禁写入字段取值或 token 明文**。
+ * @param {string} profilesDir
+ * @param {object} record
+ * @param {{ maxBytes?: number, keepRotations?: number }} [options]
+ */
+function appendAuditLog(profilesDir, record, options = {}) {
+  const dir = path.resolve(profilesDir);
+  fs.mkdirSync(dir, { recursive: true });
+  const logPath = getAuditLogPath(dir);
+  try {
+    const lst = fs.lstatSync(logPath);
+    if (lst.isSymbolicLink()) {
+      throw new Error(`[Profile] 拒绝写入符号链接审计文件：${logPath}`);
+    }
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  const maxBytes = Number.isInteger(options.maxBytes) && options.maxBytes > 0
+    ? options.maxBytes
+    : AUDIT_LOG_MAX_BYTES;
+  const keepRotations = Number.isInteger(options.keepRotations) && options.keepRotations >= 0
+    ? options.keepRotations
+    : AUDIT_LOG_KEEP_ROTATIONS;
+  const payload = {
+    ts: new Date().toISOString(),
+    ...(record && typeof record === 'object' ? record : {})
+  };
+  const line = `${JSON.stringify(payload)}\n`;
+  let currentSize = 0;
+  try {
+    currentSize = fs.statSync(logPath).size;
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  if (currentSize > 0 && currentSize + Buffer.byteLength(line, 'utf8') > maxBytes) {
+    rotateAuditLog(logPath, keepRotations);
+  }
+  const fd = fs.openSync(logPath, 'a', 0o600);
+  try {
+    fs.writeSync(fd, line, null, 'utf8');
+  } finally {
+    fs.closeSync(fd);
+  }
+  try { fs.chmodSync(logPath, 0o600); } catch (_) {}
+}
+
 module.exports = {
   PROFILE_ID_PATTERN,
   TOKEN_PREFIX,
@@ -469,6 +1019,12 @@ module.exports = {
   TOKEN_HASH_PATTERN,
   DEFAULT_PROFILE_LIMITS,
   PROFILE_CACHE_MAX_ENTRIES,
+  PROFILE_REDACT_PLACEHOLDER,
+  PROFILE_FORM_FIELDS,
+  PROFILE_ROUTING_PRESET_ORDER,
+  AUDIT_LOG_FILENAME,
+  AUDIT_LOG_MAX_BYTES,
+  AUDIT_LOG_KEEP_ROTATIONS,
   generateToken,
   hashToken,
   isValidProfileId,
@@ -487,5 +1043,16 @@ module.exports = {
   extractProfileScopeConfig,
   parseProfileConfigContent,
   createProfileTemplate,
-  writeProfileConfigFile
+  writeProfileConfigFile,
+  profileError,
+  ProfileEditError,
+  toProfileErrorPayload,
+  toProfileEditError,
+  containsRedactedPlaceholder,
+  applyProfilePatch,
+  getRoutingPresetSwitches,
+  patchProfileConfigDocument,
+  getFileSignature,
+  getAuditLogPath,
+  appendAuditLog
 };

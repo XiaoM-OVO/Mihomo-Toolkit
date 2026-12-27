@@ -19,6 +19,15 @@
 
 const { validateGroups } = require('../strategy/matcher');
 const { validateRouting } = require('../strategy/routing');
+const { resolveConfig } = require('../config');
+const { createServiceRegistries } = require('../strategy/registries');
+const { isAllowedUrl } = require('../io/ssrf');
+const {
+  assertProfileConfigSafe,
+  ProfileEditError,
+  profileError,
+  toProfileEditError
+} = require('../config/profiles');
 
 /**
  * 全量校验合并后的配置 schema（groups + routing）
@@ -42,6 +51,86 @@ function validateConfigSchema(userConfig, registries, options = {}) {
   validateRouting(routing, userConfig, registries, options);
 }
 
+/**
+ * 用户层静态校验（Phase 2 表单保存/预览共用，不触网、不做 DNS、不写盘）：
+ * 1. `assertProfileConfigSafe`：scope 白名单 + server 字段硬拒绝 + 订阅配额/URL/内联协议；
+ * 2. `resolveConfig({ profileMode: true })`：在归一化副本上执行配置归一化（禁用 include/挂载）；
+ * 3. `validateConfigSchema`：groups / routing 结构与引用完整性；
+ * 4. `isAllowedUrl` 同步字面量预检：订阅 URL 不得为回环/私网/非法协议（不解析 DNS）。
+ *
+ * 注意：返回的归一化配置只用于校验与展示摘要，**不得整份写回用户层文件**
+ * （写回由 `applyProfilePatch` + YAML Document 局部更新负责，避免默认值/未纳管字段被改写）。
+ *
+ * @param {object} draft 合并后的用户层配置
+ * @param {{ maxSubscriptions?: number }} [options]
+ * @returns {object} 归一化后的副本
+ * @throws {ProfileEditError} 带 `errors: [{ path, code, message }]`
+ */
+function validateProfileDraft(draft, options = {}) {
+  let safe;
+  try {
+    safe = assertProfileConfigSafe(draft, {
+      maxSubscriptions: options.maxSubscriptions
+    });
+  } catch (err) {
+    throw toProfileEditError(err);
+  }
+
+  let resolved;
+  try {
+    resolved = resolveConfig(safe, { profileMode: true });
+  } catch (err) {
+    throw toProfileEditError(err);
+  }
+
+  try {
+    const registries = createServiceRegistries(resolved);
+    validateConfigSchema(resolved, registries, { disabledRefs: resolved.disabledGroupRefs });
+  } catch (err) {
+    throw refineGroupErrorPath(toProfileEditError(err), resolved.groups);
+  }
+
+  const urlErrors = [];
+  if (Array.isArray(resolved.subscriptions)) {
+    resolved.subscriptions.forEach((sub, index) => {
+      if (!sub || typeof sub.url !== 'string') return;
+      if (!isAllowedUrl(sub.url.trim())) {
+        urlErrors.push(profileError(
+          'unsafe-url',
+          `subscriptions[${index}].url`,
+          `subscriptions[${index}].url: 未通过 URL 安全预检（仅允许公网 http(s) 订阅地址）`
+        ));
+      }
+    });
+  }
+  if (urlErrors.length > 0) throw new ProfileEditError(urlErrors);
+  return resolved;
+}
+
+/**
+ * 把 `[groups] 策略组「名」.field` / `-> field` 形式的策略组报错补齐为 `groups[i].field`，
+ * 与 routing 的 `routing[i]` 路径口径一致，便于表单定位。
+ * @param {ProfileEditError} editError
+ * @param {Array<object>} groups resolveConfig 归一化后的 groups
+ * @returns {ProfileEditError}
+ */
+function refineGroupErrorPath(editError, groups) {
+  if (!editError || !Array.isArray(editError.errors) || !Array.isArray(groups)) return editError;
+  for (const item of editError.errors) {
+    const matched = /^\[groups\]\s*策略组\s*「(.+?)」\s*(?:->|\.)\s*([A-Za-z0-9_]+)/.exec(item.message);
+    if (!matched) continue;
+    const [, groupName, field] = matched;
+    const index = groups.findIndex(group => group && (
+      group.name === groupName
+      || group.ref === groupName
+      || group.id === groupName
+    ));
+    if (index >= 0) item.path = `groups[${index}].${field}`;
+  }
+  return editError;
+}
+
 module.exports = {
-  validateConfigSchema
+  validateConfigSchema,
+  validateProfileDraft
 };

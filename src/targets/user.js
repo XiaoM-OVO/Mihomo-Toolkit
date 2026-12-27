@@ -31,10 +31,25 @@ const {
   parseProfileConfigContent,
   createProfileTemplate,
   writeProfileConfigFile,
+  appendAuditLog,
   PROFILE_ID_PATTERN
 } = require('../config/profiles');
 const { absolutizeMountPaths } = require('../config/mounts');
 const { expandIncludes } = require('../config/include');
+
+function writeUserAudit(profilesDir, action, profileId, extra = {}) {
+  try {
+    appendAuditLog(profilesDir, {
+      action,
+      profileId,
+      result: 'ok',
+      actor: 'cli',
+      ...extra
+    });
+  } catch (err) {
+    console.error(`⚠️ 审计日志写入失败（操作已生效）：${err.message}`);
+  }
+}
 
 function parsePositiveLimit(raw, flagName) {
   if (raw === undefined || raw === null || raw === '') return undefined;
@@ -153,6 +168,7 @@ function runUserCommand({ action, id, options = {} } = {}) {
         limits
       };
       saveRegistry(profilesDir, [...entries, entry]);
+      writeUserAudit(profilesDir, 'user_add', id, { role });
       console.log(`✅ 已创建 profile「${id}」(${role})`);
       console.log(`配置文件：${targetPath}`);
       console.log('Token（仅本次显示，请立即保存，服务端只保存哈希）：');
@@ -168,6 +184,7 @@ function runUserCommand({ action, id, options = {} } = {}) {
       entry.tokenHash = hashToken(token);
       entries[index] = entry;
       saveRegistry(profilesDir, entries);
+      writeUserAudit(profilesDir, 'user_token_rotate', id);
       console.log(`✅ 已轮换 profile「${id}」的 Token（旧 Token 立即失效）`);
       console.log('新 Token（仅本次显示，请立即保存）：');
       console.log(token);
@@ -177,6 +194,7 @@ function runUserCommand({ action, id, options = {} } = {}) {
       entry.tokenHash = '';
       entries[index] = entry;
       saveRegistry(profilesDir, entries);
+      writeUserAudit(profilesDir, 'user_token_revoke', id);
       console.log(`✅ 已吊销 profile「${id}」的 Token（账号保留，可稍后 rotate 重新签发）`);
       return;
     }
@@ -184,6 +202,7 @@ function runUserCommand({ action, id, options = {} } = {}) {
       entry.disabled = true;
       entries[index] = entry;
       saveRegistry(profilesDir, entries);
+      writeUserAudit(profilesDir, 'user_disable', id);
       console.log(`✅ 已停用 profile「${id}」`);
       return;
     }
@@ -191,6 +210,7 @@ function runUserCommand({ action, id, options = {} } = {}) {
       entry.disabled = false;
       entries[index] = entry;
       saveRegistry(profilesDir, entries);
+      writeUserAudit(profilesDir, 'user_enable', id);
       console.log(`✅ 已启用 profile「${id}」`);
       return;
     }

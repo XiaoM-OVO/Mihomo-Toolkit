@@ -15,6 +15,7 @@ const {
   loadRegistry,
   getProfilesRoot,
   getProfileConfigPath,
+  getAuditLogPath,
   hashToken
 } = require('../../src/config/profiles');
 
@@ -81,6 +82,21 @@ describe('CLI user 子命令（多租户账号管理）', () => {
       assert.equal(profileConfig.authToken, undefined);
       assert.equal(profileConfig.include, undefined);
       assert.equal(JSON.stringify(profileConfig.subscriptions || []).includes('example.com'), false);
+
+      const auditPath = getAuditLogPath(tmpDir);
+      assert.equal(fs.existsSync(auditPath), true);
+      const auditRaw = fs.readFileSync(auditPath, 'utf-8');
+      assert.equal(auditRaw.includes(token), false, '审计日志不得记录 token 明文');
+      const audits = auditRaw.trim().split('\n').map(line => JSON.parse(line));
+      assert.equal(audits.length, 1);
+      assert.equal(audits[0].action, 'user_add');
+      assert.equal(audits[0].profileId, 'alice');
+      assert.equal(audits[0].role, 'user');
+      assert.equal(audits[0].result, 'ok');
+      assert.equal(audits[0].actor, 'cli');
+      if (process.platform !== 'win32') {
+        assert.equal(fs.statSync(auditPath).mode & 0o777, 0o600);
+      }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -200,6 +216,19 @@ describe('CLI user 子命令（多租户账号管理）', () => {
       const enable = runCli(['user', 'enable', 'bob', '--profiles-dir', tmpDir]);
       assert.equal(enable.status, 0, enable.stderr);
       assert.equal(loadRegistry(tmpDir).byId.get('bob').disabled, false);
+
+      const auditRaw = fs.readFileSync(getAuditLogPath(tmpDir), 'utf-8');
+      assert.equal(auditRaw.includes(token1), false);
+      assert.equal(auditRaw.includes(token2), false);
+      const audits = auditRaw.trim().split('\n').filter(Boolean).map(line => JSON.parse(line));
+      assert.deepEqual(audits.map(item => item.action), [
+        'user_add',
+        'user_token_rotate',
+        'user_token_revoke',
+        'user_disable',
+        'user_enable'
+      ]);
+      assert.ok(audits.every(item => item.profileId === 'bob' && item.result === 'ok' && item.actor === 'cli'));
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
