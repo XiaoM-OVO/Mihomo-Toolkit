@@ -15,11 +15,12 @@ const { runNodesPipeline } = require('./nodes');
 const { runConfigPipeline } = require('./config');
 const { buildAuditReport } = require('./report');
 const { validateRequestLimits } = require('../io/limits');
-const { profileCache, normalizeCacheDurations } = require('../io/cache');
+const { profileCache, ProfileCache, normalizeCacheDurations } = require('../io/cache');
 const { processSubscriptionSources, isSubEnabled } = require('./ingestion');
 const { chineseConvert } = require('../core/chinese-sync');
 const { computeMountDigest, absolutizeMountPaths } = require('../config/mounts');
 const { expandIncludes } = require('../config/include');
+const { assertProfileConfigSafe } = require('../config/profiles');
 const dashboard = require('../strategy/dashboard');
 const { createLogger } = require('../core/logger');
 const { ICONS, TERMS } = require('../core/log-copy');
@@ -83,7 +84,7 @@ function safeErrorMessage(err) {
 /**
  * 缓存键结构版本号：键的组成方式发生不兼容变化时递增，避免历史条目被误命中。
  */
-const CACHE_KEY_VERSION = 'v2';
+const CACHE_KEY_VERSION = 'v3';
 
 /**
  * 计算构建产物缓存键 (纯函数)
@@ -129,8 +130,14 @@ function getCacheKey(userConfig = {}, options = {}) {
       configRest.customServices = safeCustomServices;
     }
 
+    const profileId = options.profileId === undefined || options.profileId === null
+      ? null
+      : String(options.profileId);
+    const profileSegment = profileId === null ? 'legacy' : `p:${profileId}`;
+
     const canonical = stableStringify({
       v: CACHE_KEY_VERSION,
+      profileId,
       outputMode,
       subs,
       mounts,
@@ -139,7 +146,7 @@ function getCacheKey(userConfig = {}, options = {}) {
     if (!canonical) return null;
 
     const digest = crypto.createHash('sha256').update(canonical).digest('hex');
-    return `profile:${CACHE_KEY_VERSION}:${digest}`;
+    return `profile:${CACHE_KEY_VERSION}:${profileSegment}:${digest}`;
   } catch {
     return null;
   }
@@ -165,35 +172,76 @@ const BACKOFF_MAX_ENTRIES = 200;
 const INITIAL_BACKOFF_MS = 10000; // 首次失败退避 10 秒
 const MAX_BACKOFF_MS = 60000;     // 最大退避 60 秒
 
-function recordRevalidateFailure(cacheKey) {
+function recordRevalidateFailure(cacheKey, backoffs = revalidateBackoffs) {
   if (!cacheKey) return;
   const now = Date.now();
-  const prev = revalidateBackoffs.get(cacheKey) || { failures: 0, until: 0 };
+  const prev = backoffs.get(cacheKey) || { failures: 0, until: 0 };
   const failures = prev.failures + 1;
   const delayMs = Math.min(INITIAL_BACKOFF_MS * Math.pow(2, failures - 1), MAX_BACKOFF_MS);
   
-  if (revalidateBackoffs.size >= BACKOFF_MAX_ENTRIES && !revalidateBackoffs.has(cacheKey)) {
-    const oldestKey = revalidateBackoffs.keys().next().value;
-    revalidateBackoffs.delete(oldestKey);
+  if (backoffs.size >= BACKOFF_MAX_ENTRIES && !backoffs.has(cacheKey)) {
+    const oldestKey = backoffs.keys().next().value;
+    backoffs.delete(oldestKey);
   }
 
   // 严格 LRU 容量控制：更新前先删后插，确保最新访问/更新的键排在 Map 末尾
-  revalidateBackoffs.delete(cacheKey);
-  revalidateBackoffs.set(cacheKey, {
+  backoffs.delete(cacheKey);
+  backoffs.set(cacheKey, {
     failures,
     until: now + delayMs
   });
 }
 
-function clearRevalidateFailure(cacheKey) {
-  if (cacheKey) revalidateBackoffs.delete(cacheKey);
+function clearRevalidateFailure(cacheKey, backoffs = revalidateBackoffs) {
+  if (cacheKey) backoffs.delete(cacheKey);
 }
 
-function isInRevalidateBackoff(cacheKey) {
-  if (!cacheKey || !revalidateBackoffs.has(cacheKey)) return false;
-  const entry = revalidateBackoffs.get(cacheKey);
+function isInRevalidateBackoff(cacheKey, backoffs = revalidateBackoffs) {
+  if (!cacheKey || !backoffs.has(cacheKey)) return false;
+  const entry = backoffs.get(cacheKey);
   // 保留 entry 记录（保持 failures 累积计数），仅判定当前时间戳是否在退避期内
   return Date.now() < entry.until;
+}
+
+/**
+ * 共享的全局（单租户兼容）流水线运行态：缓存、单飞任务表与后台刷新退避表。
+ * 未配置多租户 registry 时所有构建共享这一份，行为与历史版本一致。
+ */
+const LEGACY_PIPELINE_RUNTIME = Object.freeze({
+  profileId: null,
+  cache: profileCache,
+  normalFlights,
+  forceFlights,
+  fetchOnlyFlights,
+  revalidateBackoffs
+});
+
+/**
+ * 创建按 profile 隔离的流水线运行态：独立缓存实例（默认每 profile 16 条）、
+ * 单飞任务表与后台刷新退避表，杜绝跨租户串缓存/串单飞/互相退避。
+ * @param {{ profileId?: string|null, maxEntries?: number }} [options]
+ */
+function createIsolatedPipelineRuntime({ profileId = null, maxEntries = 16 } = {}) {
+  return {
+    profileId: profileId === undefined ? null : profileId,
+    cache: new ProfileCache({ maxEntries }),
+    normalFlights: new Map(),
+    forceFlights: new Map(),
+    fetchOnlyFlights: new Map(),
+    revalidateBackoffs: new Map()
+  };
+}
+
+/**
+ * 从构建 options 解析本次使用的流水线运行态；未显式传入时回退全局单例（兼容路径）。
+ * @param {object} [options]
+ */
+function resolvePipelineRuntime(options = {}) {
+  const runtime = options && options.pipelineRuntime;
+  if (runtime && runtime.cache && runtime.normalFlights && runtime.forceFlights && runtime.fetchOnlyFlights && runtime.revalidateBackoffs) {
+    return runtime;
+  }
+  return LEGACY_PIPELINE_RUNTIME;
 }
 
 // ─── 构建流水线阶段函数 (executeBuildPipeline 的拆解单元) ─────────────────────
@@ -356,10 +404,10 @@ async function runCleaningStage({ sourceSkeleton, userConfig, logger }) {
  * 全部失败时保留旧快照），并组装统一的 outcome 元数据（result + published + 健康度）。
  * delivered 缺省与缓存产物为同一引用；config + explain 模式下交付产物与缓存产物不同。
  */
-function finalizeBuildOutcome({ result, delivered = result, ingest, cacheKey }) {
+function finalizeBuildOutcome({ result, delivered = result, ingest, cacheKey, cache = profileCache }) {
   let published = false;
   if (ingest.canPublish) {
-    published = profileCache.set(cacheKey, result, ingest.cacheMeta) === true;
+    published = cache.set(cacheKey, result, ingest.cacheMeta) === true;
   }
   const {
     hasFailedSub,
@@ -385,7 +433,7 @@ function finalizeBuildOutcome({ result, delivered = result, ingest, cacheKey }) 
  * config 交付路径 (Checkpoint 3)：跑完策略装配管线产出完整配置产物并收口。
  * explain 激活摘要只对本次调用有意义：不进缓存，避免后续命中缓存时返回过期决策。
  */
-function deliverConfigResult({ options, ingest, userConfig, cleanProxies, classifiedNodes, meta, logger, cacheKey }) {
+function deliverConfigResult({ options, ingest, userConfig, cleanProxies, classifiedNodes, meta, logger, cacheKey, cache }) {
   const explainEnabled = options.explain === true;
   const { yamlStr, banner, outputData, userInfo, invariantViolations, explain } = runConfigPipeline({
     sourceSkeleton: ingest.sourceSkeleton,
@@ -413,7 +461,7 @@ function deliverConfigResult({ options, ingest, userConfig, cleanProxies, classi
     ? { ...configResult, explain: Array.isArray(explain) ? explain : [] }
     : configResult;
 
-  return finalizeBuildOutcome({ result: configResult, delivered, ingest, cacheKey });
+  return finalizeBuildOutcome({ result: configResult, delivered, ingest, cacheKey, cache });
 }
 
 /**
@@ -429,7 +477,8 @@ async function executeBuildPipeline({
   logger,
   cacheKey,
   enableCache,
-  generation
+  generation,
+  cache = profileCache
 }) {
   const ioLogger = typeof logger.child === 'function' ? logger.child('IO') : logger;
   const cleanLogger = typeof logger.child === 'function' ? logger.child('Cleaner') : logger;
@@ -487,7 +536,7 @@ async function executeBuildPipeline({
       meta,
       outputData: { proxies: cleanProxies }
     };
-    return finalizeBuildOutcome({ result: nodesResult, ingest, cacheKey });
+    return finalizeBuildOutcome({ result: nodesResult, ingest, cacheKey, cache });
   }
 
   // ─── 🛑 Checkpoint 2: 交付审计报告 (report 模式早退截断) ───
@@ -499,7 +548,7 @@ async function executeBuildPipeline({
       meta,
       report: reportData
     };
-    return finalizeBuildOutcome({ result: reportResult, ingest, cacheKey });
+    return finalizeBuildOutcome({ result: reportResult, ingest, cacheKey, cache });
   }
 
   // ─── 🛑 Checkpoint 3: 交付完整配置 (config 模式跑完全程) ───
@@ -511,7 +560,8 @@ async function executeBuildPipeline({
     classifiedNodes,
     meta,
     logger: stratLogger,
-    cacheKey
+    cacheKey,
+    cache
   });
 }
 
@@ -523,23 +573,25 @@ async function executeBuildPipeline({
 async function launchSingleFlightBuild(ctx) {
   const { cacheKey, isForce, enableCache, options = {} } = ctx;
   const isRevalidating = !!options.isRevalidating;
+  const pipelineRuntime = resolvePipelineRuntime({ pipelineRuntime: ctx.pipelineRuntime || options.pipelineRuntime });
+  const cache = pipelineRuntime.cache;
 
   // 统一的构建执行器：分配 generation，处理终态失效淘汰（单一职责点并带代次保护）
   const runBuildTask = async (taskGeneration) => {
-    const outcome = await executeBuildPipeline({ ...ctx, generation: taskGeneration });
+    const outcome = await executeBuildPipeline({ ...ctx, cache, generation: taskGeneration });
     // 终态失效保护（单一职责点）：仅当本次构建「可用订阅为 0 且全部订阅均为终态失效」时，
     // 原 Profile 快照才真正失去可交付内容，必须物理淘汰 profileCache 中的条目。
     // 部分订阅终态失效但仍有健康订阅时，保留并覆盖为降级快照，避免一条 401 拖垮多订阅缓存。
     // 代际保护：若较新的构建已经成功发布了更高代际的缓存，禁止较旧的失败任务误删新缓存。
     if (outcome.hasTerminalFailure && outcome.usableSubCount === 0 && cacheKey) {
-      profileCache.delete(cacheKey, taskGeneration);
+      cache.delete(cacheKey, taskGeneration);
     }
     return outcome;
   };
 
   // 不可缓存或未生成有效 key 时不进 Single-Flight 任务表，独立执行
   if (!enableCache || !cacheKey) {
-    const generation = profileCache.nextGeneration();
+    const generation = cache.nextGeneration();
     return runBuildTask(generation)
       .then((outcome) => {
         if (typeof options.onBuildOutcome === 'function') {
@@ -560,11 +612,11 @@ async function launchSingleFlightBuild(ctx) {
   }
 
   // 构建开始前分配 generation
-  const generation = profileCache.nextGeneration();
+  const generation = cache.nextGeneration();
   // 仅拉取模式使用独立单飞表：其结果不可交付，绝不能被客户端请求复用
   const flightTable = options.fetchOnly === true
-    ? fetchOnlyFlights
-    : (isForce ? forceFlights : normalFlights);
+    ? pipelineRuntime.fetchOnlyFlights
+    : (isForce ? pipelineRuntime.forceFlights : pipelineRuntime.normalFlights);
 
   const flightPromise = (async () => {
     try {
@@ -572,16 +624,16 @@ async function launchSingleFlightBuild(ctx) {
       // 成功发布新缓存后清除退避状态：降级发布（仍有可用订阅）同样视为有效发布，
       // 单订阅级失败退避已在 IO 层独立控制，不会再造成回源风暴。
       if (outcome.published) {
-        clearRevalidateFailure(cacheKey);
+        clearRevalidateFailure(cacheKey, pipelineRuntime.revalidateBackoffs);
       } else if (isRevalidating) {
         // 仅在后台 Revalidate 模式下：若构建完成但未能发布（无可用订阅或 Generation 拒绝），记录退避
-        recordRevalidateFailure(cacheKey);
+        recordRevalidateFailure(cacheKey, pipelineRuntime.revalidateBackoffs);
       }
       return outcome;
     } catch (err) {
       // 仅在后台 Revalidate 模式下抛出异常时记录退避
       if (isRevalidating) {
-        recordRevalidateFailure(cacheKey);
+        recordRevalidateFailure(cacheKey, pipelineRuntime.revalidateBackoffs);
       }
       throw err;
     } finally {
@@ -615,9 +667,9 @@ async function launchSingleFlightBuild(ctx) {
 /**
  * 异步触发后台 Revalidate (Stale 触发)
  */
-function triggerBackgroundRevalidate(userConfig, options, logger, cacheKey) {
+function triggerBackgroundRevalidate(userConfig, options, logger, cacheKey, pipelineRuntime = LEGACY_PIPELINE_RUNTIME) {
   // 1. 若处于失败退避期，直接放弃本次触发，避免连续回源风暴
-  if (isInRevalidateBackoff(cacheKey)) {
+  if (isInRevalidateBackoff(cacheKey, pipelineRuntime.revalidateBackoffs)) {
     if (logger.isLevelEnabled('debug')) {
       logger.debug(`⏳ 后台刷新退避中，跳过回源 [${cacheKey}]`);
     }
@@ -625,7 +677,7 @@ function triggerBackgroundRevalidate(userConfig, options, logger, cacheKey) {
   }
 
   // 2. 若已有正在进行的强制刷新，直接复用该任务，不重复开工
-  if (forceFlights.has(cacheKey)) {
+  if (pipelineRuntime.forceFlights.has(cacheKey)) {
     if (logger.isLevelEnabled('debug')) {
       logger.debug(`⏳ 同键强制构建进行中，共享等待 [${cacheKey}]`);
     }
@@ -646,7 +698,8 @@ function triggerBackgroundRevalidate(userConfig, options, logger, cacheKey) {
     logger: revalidateLogger,
     cacheKey,
     enableCache: true,
-    isForce: true
+    isForce: true,
+    pipelineRuntime
   }).catch((err) => {
     // 捕获所有后台异常并使用 safeErrorMessage 安全格式化，严禁二次抛错与未捕获的 Promise rejection
     revalidateLogger.warn(`⚠️ 后台异步更新失败（保留当前缓存）：${safeErrorMessage(err)}`);
@@ -663,8 +716,13 @@ async function runPipelineEngine(userConfig = {}, options = {}) {
   // 入口统一兜底：与 CLI / server 装载现场保持同一套处理顺序（先 absolutize 挂载路径，再展开 include）。
   // 基准目录优先取调用方显式传入的 options.baseDir —— SDK 跨目录调用时 cwd 不可信；
   // 装载现场已转过绝对路径的配置在此为幂等空操作，行为不变。
+  // 多租户用户层（profileMode）半可信：不展开 include、不解析挂载路径，仅做 scope 白名单校验。
   const configBaseDir = options.baseDir || process.cwd();
-  userConfig = expandIncludes(absolutizeMountPaths(userConfig || {}, configBaseDir), configBaseDir);
+  if (options.profileMode === true) {
+    assertProfileConfigSafe(userConfig || {});
+  } else {
+    userConfig = expandIncludes(absolutizeMountPaths(userConfig || {}, configBaseDir), configBaseDir);
+  }
 
   const isTest = isTestEnvironment();
   const envLogLevel = process.env.LOG_LEVEL || (process.env.DEBUG ? 'debug' : '');
@@ -686,11 +744,16 @@ async function runPipelineEngine(userConfig = {}, options = {}) {
 
   const resilience = resolveResilienceContext(options);
   const effectiveOptions = { ...options, resilience };
+  const pipelineRuntime = resolvePipelineRuntime(effectiveOptions);
+  effectiveOptions.pipelineRuntime = pipelineRuntime;
 
   const enableCache = userConfig.enableCache !== false && !options.noCache;
   // 交付形态进入缓存/构建之前的 fail-closed 校验：非法值不得产生缓存键，也不得进入任何流水线。
   const outputMode = normalizeOutputMode(options.mode || userConfig.outputMode || 'config');
-  const cacheKey = getCacheKey(userConfig, { ...options, mode: outputMode });
+  const effectiveProfileId = options.profileId !== undefined && options.profileId !== null
+    ? String(options.profileId)
+    : (pipelineRuntime.profileId !== undefined && pipelineRuntime.profileId !== null ? String(pipelineRuntime.profileId) : null);
+  const cacheKey = getCacheKey(userConfig, { ...options, profileId: effectiveProfileId, mode: outputMode });
   const isForce = !!options.forceRefresh;
 
   // 状态感知回调：旧调用方未传时为空调用
@@ -709,7 +772,7 @@ async function runPipelineEngine(userConfig = {}, options = {}) {
       notifyCacheStatus('force', { cacheKey });
     } else {
       const durations = normalizeCacheDurations(userConfig);
-      const cacheEntry = profileCache.getWithStatus(cacheKey, durations);
+      const cacheEntry = pipelineRuntime.cache.getWithStatus(cacheKey, durations);
 
       const formatDegradedSummary = (entry) => {
         const details = [];
@@ -757,7 +820,7 @@ async function runPipelineEngine(userConfig = {}, options = {}) {
         });
         // 启动后台静默更新（仅常驻服务模式；一次性运行进程即将退出，不得触发后台悬挂重验）
         if (resilience.isStateful) {
-          triggerBackgroundRevalidate(userConfig, effectiveOptions, logger, cacheKey);
+          triggerBackgroundRevalidate(userConfig, effectiveOptions, logger, cacheKey, pipelineRuntime);
         }
         // 立即返回陈旧快照
         return cacheEntry.result;
@@ -793,21 +856,21 @@ async function runPipelineEngine(userConfig = {}, options = {}) {
   if (isForce) {
     // 强制请求：规则 3 & 4
     // 若已有正在执行的强制构建，直接共享；不得共享普通构建
-    if (cacheKey && forceFlights.has(cacheKey)) {
+    if (cacheKey && pipelineRuntime.forceFlights.has(cacheKey)) {
       logger.info('⏳ 同键强制构建进行中，共享等待');
-      return await awaitFlightAndNotify(forceFlights.get(cacheKey));
+      return await awaitFlightAndNotify(pipelineRuntime.forceFlights.get(cacheKey));
     }
   } else {
     // 普通请求 (Miss / Expired)：规则 1 & 2
     // 优先：若已有同键强制构建正在跑，直接复用等待强制构建
-    if (cacheKey && forceFlights.has(cacheKey)) {
+    if (cacheKey && pipelineRuntime.forceFlights.has(cacheKey)) {
       logger.info('⏳ 同键强制构建进行中，共享等待');
-      return await awaitFlightAndNotify(forceFlights.get(cacheKey));
+      return await awaitFlightAndNotify(pipelineRuntime.forceFlights.get(cacheKey));
     }
     // 其次：若已有同键普通构建正在跑，直接共享
-    if (cacheKey && normalFlights.has(cacheKey)) {
+    if (cacheKey && pipelineRuntime.normalFlights.has(cacheKey)) {
       logger.info('⏳ 同键构建进行中，共享等待');
-      return await awaitFlightAndNotify(normalFlights.get(cacheKey));
+      return await awaitFlightAndNotify(pipelineRuntime.normalFlights.get(cacheKey));
     }
   }
 
@@ -818,7 +881,8 @@ async function runPipelineEngine(userConfig = {}, options = {}) {
     logger,
     cacheKey,
     enableCache,
-    isForce
+    isForce,
+    pipelineRuntime
   });
 }
 
@@ -826,8 +890,9 @@ module.exports = {
   runPipelineEngine,
   buildProfile: runPipelineEngine,
   buildProfileCacheKey: getCacheKey,
-  /** 导出全局 Profile SWR 缓存运行指标（hits/misses/hitRate），供 targets 层 /healthz 监控消费 */
-  getProfileCacheStats: () => profileCache.getStats(),
+  createIsolatedPipelineRuntime,
+  /** 导出 Profile SWR 缓存运行指标（hits/misses/hitRate），供 targets 层 /healthz 监控消费 */
+  getProfileCacheStats: (cache = profileCache) => cache.getStats(),
   normalizeOutputMode,
   VALID_OUTPUT_MODES,
   createLogger,
@@ -840,6 +905,7 @@ module.exports = {
     revalidateBackoffs,
     recordRevalidateFailure,
     clearRevalidateFailure,
-    isInRevalidateBackoff
+    isInRevalidateBackoff,
+    LEGACY_PIPELINE_RUNTIME
   }
 };

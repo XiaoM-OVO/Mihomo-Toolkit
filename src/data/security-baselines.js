@@ -119,6 +119,20 @@ const MULTI_TENANT_SUFFIXES = [
 ];
 
 // ─────────────────────────────────────────────────────────────────────────────
+// 4.1 内联订阅节点 URI scheme 白名单（用户层与远程配置共用，单一事实源）
+// ─────────────────────────────────────────────────────────────────────────────
+
+/**
+ * 允许出现在 `subscriptions[].uri` 的内联节点协议 scheme。
+ * 与 `src/io/parsers/index.js` 的 `registerParser(...)` 注册表一一对应；
+ * 不带 scheme 的纯 base64 订阅块照常放行（base64 字母表不含 `:`）。
+ */
+const INLINE_URI_SCHEMES = Object.freeze([
+  'vless', 'vmess', 'trojan', 'ss', 'hysteria2', 'hy2',
+  'tuic', 'socks', 'socks5', 'http', 'https'
+]);
+
+// ─────────────────────────────────────────────────────────────────────────────
 // 5. 基线合并工具（纯函数）
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -211,6 +225,7 @@ module.exports = {
   SKELETON_EXEMPT_GROUPS,
   FAKEIP_FILTER_BASELINE,
   MULTI_TENANT_SUFFIXES,
+  INLINE_URI_SCHEMES,
   ENTRY_NORMALIZERS,
   normalizeDomainList,
   mergeBaseline,

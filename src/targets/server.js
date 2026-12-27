@@ -10,9 +10,15 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const yaml = require('yaml');
-const { buildProfile, normalizeOutputMode, getProfileCacheStats } = require('../pipeline/engine');
+const {
+  buildProfile,
+  normalizeOutputMode,
+  getProfileCacheStats,
+  createIsolatedPipelineRuntime
+} = require('../pipeline/engine');
 const { createLogger, createRepeatGate, formatDuration } = require('../core/logger');
-const { safeFetchText } = require('../io/fetcher');
+const { safeFetchText, SubStaleCacheMap } = require('../io/fetcher');
+const { createResidentResilienceContext } = require('../pipeline/resilience');
 const { isAllowedUrlAsync, redactUrl } = require('../io/ssrf');
 const { validateRequestLimits, DEFAULT_REQUEST_LIMITS } = require('../io/limits');
 const { hardenRemoteConfig } = require('../core/security/remote-config');
@@ -20,6 +26,14 @@ const { absolutizeMountPaths } = require('../config/mounts');
 const { resolveUaVariantPatterns, matchUaVariant } = require('../config/ua-variant');
 const { UA_OS_PARAM_VALUES, UA_OS_PARAM_TO_OSTYPE, UA_VARIANT_OS } = require('../data/ua-variants');
 const { expandIncludes } = require('../config/include');
+const {
+  PROFILE_CACHE_MAX_ENTRIES,
+  DEFAULT_PROFILE_LIMITS,
+  resolveProfilesDir,
+  loadRegistry,
+  parseProfileConfigContent,
+  hashToken
+} = require('../config/profiles');
 const { normalizeSubDomains, normalizeProxyRules, isTrustedProxy, maskIpForLog } = require('../infra/ip');
 const { renderDelivery } = require('../strategy/delivery-overlay');
 const { chineseConvert } = require('../core/chinese-sync');
@@ -215,9 +229,178 @@ function resolveRequestHosts({ rawHost, allowedHosts = [], boundLoopback = true,
 
 // ─── 配置装载与热重载 ──────────────────────────────────────────────────────
 
+/** 创建空的构建健康快照容器（每 profile 一份，避免跨租户泄露订阅健康信息） */
+function createBuildHealthSnapshot() {
+  return {
+    lastBuildAt: 0,
+    lastBuildOk: false,
+    hasFailedSub: false,
+    hasTerminalFailure: false,
+    degraded: false,
+    usableSubCount: 0,
+    failedSubCount: 0,
+    staleSubCount: 0,
+    // 仅保留订阅标识用于交付期降级提示，绝不携带 URL
+    failedTags: [],
+    staleTags: []
+  };
+}
+
+/** 创建每 profile 运行时对象；legacy 隐藏管理员共享 root 配置/缓存/全局运行态 */
+function createProfileRuntime(options = {}) {
+  const isLegacy = options.isLegacy === true;
+  const runtime = {
+    id: options.id,
+    name: options.name || options.id,
+    role: options.role || 'user',
+    disabled: options.disabled === true,
+    isLegacy,
+    profileMode: options.profileMode === true,
+    configPath: options.configPath,
+    configState: options.configState,
+    buildHealth: options.buildHealth,
+    lastRefreshTimes: options.lastRefreshTimes,
+    activeBuilds: 0,
+    backgroundRefreshing: false,
+    limits: options.limits || {
+      maxConcurrentBuilds: DEFAULT_PROFILE_LIMITS.maxConcurrentBuilds,
+      maxSubscriptions: DEFAULT_PROFILE_LIMITS.maxSubscriptions
+    },
+    pipelineRuntime: null,
+    resilience: null
+  };
+  if (!isLegacy) {
+    runtime.profileMode = true;
+    runtime.pipelineRuntime = createIsolatedPipelineRuntime({
+      profileId: runtime.id,
+      maxEntries: options.cacheEntries || PROFILE_CACHE_MAX_ENTRIES
+    });
+    runtime.resilience = createResidentResilienceContext({
+      staleCache: new SubStaleCacheMap(),
+      failureBackoff: new Map()
+    });
+  }
+  return runtime;
+}
+
+/** 每 profile 有效订阅上限 = min(profile 配额, 服务端 security.maxSubscriptionUrls) */
+function effectiveProfileMaxSubscriptions(ctx, runtime) {
+  const serverSecurity = (ctx.configState && ctx.configState.localConfig && ctx.configState.localConfig.security) || {};
+  const serverMax = Number(serverSecurity.maxSubscriptionUrls) > 0
+    ? Number(serverSecurity.maxSubscriptionUrls)
+    : DEFAULT_REQUEST_LIMITS.maxSubscriptionUrls;
+  const profileMax = runtime && runtime.limits && Number(runtime.limits.maxSubscriptions) > 0
+    ? Number(runtime.limits.maxSubscriptions)
+    : serverMax;
+  return Math.min(profileMax, serverMax);
+}
+
+/** 启动期装载某个 registry profile 的用户层配置（fail-closed：错误仅拒绝该 profile） */
+function loadInitialProfileConfigState(ctx, runtime) {
+  if (!fs.existsSync(runtime.configPath)) {
+    const err = new Error(`profile 配置文件不存在：${runtime.configPath}`);
+    ctx.serverLogger.error(`❌ profile「${runtime.id}」配置不存在，已拒绝加载：${err.message}`);
+    return { localConfig: {}, lastConfigMtime: 0, loadError: err, reloadFlight: null };
+  }
+  let stat;
+  try {
+    stat = fs.statSync(runtime.configPath);
+  } catch (err) {
+    ctx.serverLogger.error(`❌ profile「${runtime.id}」配置无法读取：${err.message}`);
+    return { localConfig: {}, lastConfigMtime: 0, loadError: err, reloadFlight: null };
+  }
+  try {
+    const raw = fs.readFileSync(runtime.configPath, 'utf-8');
+    const localConfig = parseProfileConfigContent(raw, {
+      maxSubscriptions: effectiveProfileMaxSubscriptions(ctx, runtime)
+    });
+    return { localConfig, lastConfigMtime: stat.mtimeMs, loadError: null, reloadFlight: null };
+  } catch (err) {
+    ctx.serverLogger.error(`❌ profile「${runtime.id}」配置无效，已拒绝加载：${err.message}`);
+    return { localConfig: {}, lastConfigMtime: stat.mtimeMs, loadError: err, reloadFlight: null };
+  }
+}
+
+/** 将 registry 条目同步为 ProfileRuntime（保留同 id 同路径 profile 的缓存/健康/单飞状态） */
+function buildRegistryProfileRuntime(ctx, entry) {
+  const existing = ctx.profiles.get(entry.id);
+  if (existing && existing.profileMode && existing.configPath === entry.configPath) {
+    existing.name = entry.name;
+    existing.role = entry.role;
+    existing.disabled = entry.disabled;
+    existing.limits = { ...entry.limits };
+    return existing;
+  }
+  const runtime = createProfileRuntime({
+    id: entry.id,
+    name: entry.name,
+    role: entry.role,
+    disabled: entry.disabled,
+    profileMode: true,
+    configPath: entry.configPath,
+    configState: { localConfig: {}, lastConfigMtime: 0, loadError: null, reloadFlight: null },
+    buildHealth: createBuildHealthSnapshot(),
+    lastRefreshTimes: new Map(),
+    limits: { ...entry.limits }
+  });
+  runtime.configState = loadInitialProfileConfigState(ctx, runtime);
+  return runtime;
+}
+
 /**
- * 解析配置文件内容并展开包含片段与挂载路径
+ * 应用已加载的 registry：重建 profiles / tokenIndex（tokenHash -> ProfileRuntime）。
+ * 被移除的 profile 从索引中摘除（其 token 立即失效）；同 id 的保留运行态。
  */
+function applyRegistryState(ctx, loaded) {
+  const nextProfiles = new Map();
+  const nextTokenIndex = new Map();
+  for (const entry of loaded.entries) {
+    const runtime = buildRegistryProfileRuntime(ctx, entry);
+    nextProfiles.set(entry.id, runtime);
+    if (entry.tokenHash) {
+      nextTokenIndex.set(entry.tokenHash, runtime);
+    }
+  }
+  ctx.profiles = nextProfiles;
+  ctx.tokenIndex = nextTokenIndex;
+  ctx.registry.dir = loaded.profilesDir;
+  ctx.registry.appliedMtime = loaded.mtimeMs;
+}
+
+/**
+ * registry 热重载：每次请求前低成本 stat，mtime 变化则重新解析并重建 token 索引。
+ * 解析失败保留上一份有效 registry 并记录错误（fail-closed，避免改坏文件后全部放行/失效）。
+ */
+function reloadRegistryIfChanged(ctx) {
+  if (!ctx.registry.enabled) return;
+  let stat;
+  try {
+    stat = fs.statSync(ctx.registry.path);
+    ctx.registry.missingLogged = false;
+  } catch {
+    if (!ctx.registry.missingLogged) {
+      ctx.registry.missingLogged = true;
+      ctx.serverLogger.error('❌ registry 文件被移动或删除（保留上一份有效登记表）');
+    }
+    return;
+  }
+  if (stat.mtimeMs === ctx.registry.appliedMtime) return;
+  try {
+    const loaded = loadRegistry(ctx.registry.dir);
+    if (!loaded.exists) {
+      ctx.serverLogger.error('❌ registry 文件被移动或删除（保留上一份有效登记表）');
+      ctx.registry.appliedMtime = stat.mtimeMs;
+      return;
+    }
+    applyRegistryState(ctx, loaded);
+    ctx.serverLogger.info(`🔄 账号登记表已热重载（${ctx.profiles.size} 个 profile）`);
+  } catch (err) {
+    ctx.registry.appliedMtime = stat.mtimeMs;
+    ctx.serverLogger.error(`❌ 账号登记表热重载失败（保留上一份有效登记表）：${err.message}`);
+  }
+}
+
+/** 解析并展开配置内容（legacy / 根配置：允许 mounts + include） */
 function parseConfigContent(content, configPath) {
   const parsed = (configPath.endsWith('.yaml') || configPath.endsWith('.yml'))
     ? (yaml.parse(content) || {})
@@ -297,7 +480,10 @@ function createServerLogger(options, localConfig) {
  *
  * @returns {Promise<object>} 当前生效的配置对象（即 ctx.configState.localConfig）
  */
-async function getOrReloadConfig(ctx) {
+async function getOrReloadConfig(ctx, runtime = null) {
+  if (runtime && runtime.profileMode) {
+    return getOrReloadProfileConfig(ctx, runtime);
+  }
   const { configPath, configState, serverLogger } = ctx;
   if (!fs.existsSync(configPath)) {
     return configState.localConfig;
@@ -373,6 +559,70 @@ async function getOrReloadConfig(ctx) {
   return configState.reloadFlight;
 }
 
+/**
+ * profile 用户层配置热重载（不展开 include / 不解析挂载，仅做 scope 白名单校验）。
+ * 与根配置相同的单飞 / 0 字节防抖 / 失败保底语义；错误日志带 profile id。
+ */
+async function getOrReloadProfileConfig(ctx, runtime) {
+  const { configPath } = runtime;
+  const configState = runtime.configState;
+  if (!fs.existsSync(configPath)) {
+    return configState.localConfig;
+  }
+  let stat;
+  try {
+    stat = await fs.promises.stat(configPath);
+  } catch {
+    return configState.localConfig;
+  }
+  if (stat.mtimeMs === configState.lastConfigMtime) {
+    return configState.localConfig;
+  }
+  if (configState.reloadFlight) {
+    return configState.reloadFlight;
+  }
+
+  configState.reloadFlight = (async () => {
+    const MAX_RETRIES = 2;
+    const RETRY_DELAY_MS = 60;
+    let lastErr = null;
+    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+      try {
+        const statNow = await fs.promises.stat(configPath);
+        if (statNow.size === 0 && configState.localConfig && Object.keys(configState.localConfig).length > 0) {
+          throw new Error('配置文件大小为 0 字节 (疑似编辑器正在写入中)');
+        }
+        const raw = await fs.promises.readFile(configPath, 'utf-8');
+        if (!raw.trim() && configState.localConfig && Object.keys(configState.localConfig).length > 0) {
+          throw new Error('配置文件内容为空 (疑似未写完)');
+        }
+        const parsed = parseProfileConfigContent(raw, {
+          maxSubscriptions: effectiveProfileMaxSubscriptions(ctx, runtime)
+        });
+        configState.localConfig = parsed;
+        configState.lastConfigMtime = statNow.mtimeMs;
+        configState.loadError = null;
+        ctx.serverLogger.info(`🔄 profile「${runtime.id}」配置变动，已平滑重载`);
+        return configState.localConfig;
+      } catch (err) {
+        lastErr = err;
+        if (attempt < MAX_RETRIES) {
+          await new Promise(r => { setTimeout(r, RETRY_DELAY_MS); });
+        }
+      }
+    }
+    try {
+      const fallbackStat = await fs.promises.stat(configPath);
+      configState.lastConfigMtime = fallbackStat.mtimeMs;
+    } catch (_) {}
+    ctx.serverLogger.error(`❌ profile「${runtime.id}」配置热重载失败（保留上一份有效配置）：${lastErr?.message || lastErr}`);
+    return configState.localConfig;
+  })().finally(() => {
+    configState.reloadFlight = null;
+  });
+  return configState.reloadFlight;
+}
+
 // ─── 构建健康快照与后台刷新 ────────────────────────────────────────────────
 
 /**
@@ -404,24 +654,58 @@ function recordBuildHealth(buildHealth, outcome = {}) {
  * @param {string} logMessage 启动日志说明
  * @returns {Promise<boolean>} 本轮是否执行完成（被刷新锁跳过时返回 false）
  */
-async function runGuardedBackgroundRefresh(ctx, triggerName, logMessage) {
-  const { serverLogger, buildHealth } = ctx;
-  if (ctx.runtime.isBackgroundRefreshing) {
-    serverLogger.warn(`⏳ 上一轮后台刷新未结束，跳过本轮 [${triggerName}]`);
+async function runGuardedBackgroundRefresh(ctx, triggerName, logMessage, profileRuntime = null) {
+  const runtime = profileRuntime || ctx.legacyProfile;
+  const { serverLogger } = ctx;
+  if (ctx.runtime.isShuttingDown) return false;
+  const isLegacyRuntime = !runtime || runtime.isLegacy === true;
+  if (!isLegacyRuntime && runtime.disabled) return false;
+  if (!isLegacyRuntime && runtime.profileMode && runtime.configState.loadError) {
+    serverLogger.warn(`⚠️ profile「${runtime.id}」配置无效，跳过后台刷新 [${triggerName}]`);
+    return false;
+  }
+  const isRefreshing = () => runtime.backgroundRefreshing === true ||
+    (isLegacyRuntime && ctx.runtime.isBackgroundRefreshing === true);
+  if (isRefreshing()) {
+    serverLogger.warn(`⏳ 上一轮后台刷新未结束，跳过本轮 [${triggerName}]${isLegacyRuntime ? '' : ` [${runtime.id}]`}`);
     return false;
   }
 
-  ctx.runtime.isBackgroundRefreshing = true;
-  const taskLogger = serverLogger.child(triggerName);
+  // 多租户 profile 的后台刷新同样受全局 + profile 并发上限约束
+  let quotaCounted = false;
+  if (!isLegacyRuntime) {
+    const globalLimit = effectiveGlobalMaxConcurrent(ctx);
+    const profileLimit = runtime.limits && runtime.limits.maxConcurrentBuilds > 0
+      ? runtime.limits.maxConcurrentBuilds
+      : null;
+    if (ctx.runtime.activeBuilds >= globalLimit || (profileLimit && runtime.activeBuilds >= profileLimit)) {
+      serverLogger.warn(`⏳ 后台刷新跳过：并发已达上限 [${triggerName}] [${runtime.id}]`);
+      return false;
+    }
+    ctx.runtime.activeBuilds++;
+    runtime.activeBuilds++;
+    quotaCounted = true;
+  }
+
+  runtime.backgroundRefreshing = true;
+  const bgRefreshKey = isLegacyRuntime ? '__legacy__' : runtime.id;
+  ctx.runtime.isBackgroundRefreshingByProfile.set(bgRefreshKey, true);
+  ctx.runtime.isBackgroundRefreshing = ctx.runtime.isBackgroundRefreshingByProfile.size > 0;
+  const taskLogger = isLegacyRuntime
+    ? serverLogger.child(triggerName)
+    : serverLogger.child(`${triggerName}:${runtime.id}`);
 
   try {
+    const currentConfig = await getOrReloadConfig(ctx, runtime);
+    if (!Array.isArray(currentConfig.subscriptions) || currentConfig.subscriptions.length === 0) {
+      return false;
+    }
     if (logMessage) taskLogger.info(logMessage);
     let published = false;
     let hasFailedSub = false;
     const isWarmup = triggerName === 'Warmup';
 
-    const currentConfig = await getOrReloadConfig(ctx);
-    await buildProfile(currentConfig, {
+    const buildOptions = {
       production: true,
       forceRefresh: true,
       // 预热只做「原始订阅快照」（L1）：此时没有真实请求，无需为任何 Host 生成交付视图；
@@ -431,9 +715,16 @@ async function runGuardedBackgroundRefresh(ctx, triggerName, logMessage) {
       onBuildOutcome: (outcome) => {
         published = !!outcome?.published;
         hasFailedSub = !!outcome?.hasFailedSub;
-        recordBuildHealth(buildHealth, outcome);
+        recordBuildHealth(runtime.buildHealth, outcome);
       }
-    });
+    };
+    if (runtime.profileMode) {
+      buildOptions.profileMode = true;
+      buildOptions.pipelineRuntime = runtime.pipelineRuntime;
+      buildOptions.profileId = runtime.id;
+    }
+    if (runtime.resilience) buildOptions.resilience = runtime.resilience;
+    await buildProfile(currentConfig, buildOptions);
 
     if (isWarmup) {
       if (hasFailedSub) {
@@ -459,7 +750,13 @@ async function runGuardedBackgroundRefresh(ctx, triggerName, logMessage) {
     }
     return false;
   } finally {
-    ctx.runtime.isBackgroundRefreshing = false;
+    runtime.backgroundRefreshing = false;
+    ctx.runtime.isBackgroundRefreshingByProfile.delete(bgRefreshKey);
+    ctx.runtime.isBackgroundRefreshing = ctx.runtime.isBackgroundRefreshingByProfile.size > 0;
+    if (quotaCounted) {
+      ctx.runtime.activeBuilds--;
+      runtime.activeBuilds--;
+    }
   }
 }
 
@@ -499,11 +796,16 @@ function describeRequestUrl(reqUrl) {
  *
  * @returns {boolean} true 表示已写出 503 响应，调用方应立即返回
  */
-function rejectIfOverloaded(ctx, req, res, reqId) {
+function effectiveGlobalMaxConcurrent(ctx) {
   const localConfig = ctx.configState.localConfig;
-  const effectiveMaxConcurrent = Number(localConfig.maxConcurrentBuilds) > 0
+  return Number(localConfig.maxConcurrentBuilds) > 0
     ? Number(localConfig.maxConcurrentBuilds)
     : ctx.maxConcurrentBuilds;
+}
+
+function rejectIfOverloaded(ctx, req, res, reqId) {
+  const localConfig = ctx.configState.localConfig;
+  const effectiveMaxConcurrent = effectiveGlobalMaxConcurrent(ctx);
   if (ctx.runtime.activeBuilds < effectiveMaxConcurrent) return false;
 
   const seenTimes = ctx.overloadAuditGate('sub-overload');
@@ -519,23 +821,95 @@ function rejectIfOverloaded(ctx, req, res, reqId) {
 }
 
 /**
+ * 单 profile 并发上限熔断：超限返回 429（带 Retry-After），不影响其他 profile。
+ * @returns {boolean} true 表示已写出 429 响应
+ */
+function rejectIfProfileOverloaded(ctx, runtime, req, res, reqId) {
+  const limit = runtime && runtime.limits && Number(runtime.limits.maxConcurrentBuilds) > 0
+    ? Number(runtime.limits.maxConcurrentBuilds)
+    : 0;
+  if (!limit || runtime.activeBuilds < limit) return false;
+  const seenTimes = ctx.overloadAuditGate(`profile-overload:${runtime.id}`);
+  const detail = `profile「${runtime.id}」并发构建已达上限（${runtime.activeBuilds}/${limit}）`;
+  if (seenTimes > 1) {
+    ctx.serverLogger.debug(`⏳ profile 并发过载：重复拒绝 ${reqId}（第 ${seenTimes} 次 · ${detail}）`);
+  } else {
+    ctx.serverLogger.warn(`⏳ profile 并发过载：拒绝请求 ${reqId}（${detail}）`);
+  }
+  res.writeHead(429, { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '5' });
+  res.end('Too Many Requests: profile concurrency limit reached, please retry later.');
+  return true;
+}
+
+/** 提取请求携带的凭据：?token= 优先于 Authorization: Bearer */
+function extractProvidedToken(req, reqUrl) {
+  const urlToken = reqUrl.searchParams.get('token');
+  const headerAuth = req.headers['authorization'] || '';
+  const bearerToken = headerAuth.startsWith('Bearer ') ? headerAuth.slice(7) : '';
+  return urlToken || bearerToken;
+}
+
+/** 输出统一的 401 拒绝日志与响应（不记录凭据明文） */
+function rejectUnauthorized(ctx, req, res, reqId, safeUrl, clientIp, reason) {
+  ctx.serverLogger.warn(`🛑 拒绝未授权访问 ${reqId}：${req.method} ${safeUrl}（来自 ${clientIp} · ${reason}）`);
+  res.writeHead(401, { 'Content-Type': 'text/plain' });
+  res.end('Unauthorized: Invalid or missing token. Provide ?token=xxx or Authorization: Bearer xxx');
+  return reason;
+}
+
+/**
  * 校验请求携带的 Token（?token= 优先于 Authorization: Bearer，恒定时间比较）。
  * 校验失败时输出拒绝日志并写出 401 响应。
  *
  * @returns {string|null} 拒绝原因；null 表示鉴权通过
  */
 function rejectUnauthorizedRequest(ctx, req, reqUrl, res, reqId, safeUrl, clientIp, authToken) {
-  const urlToken = reqUrl.searchParams.get('token');
-  const headerAuth = req.headers['authorization'] || '';
-  const bearerToken = headerAuth.startsWith('Bearer ') ? headerAuth.slice(7) : '';
-  const providedToken = urlToken || bearerToken;
+  const providedToken = extractProvidedToken(req, reqUrl);
   if (safeTokenEqual(providedToken, authToken)) return null;
-
   const reason = providedToken ? '凭据不匹配' : '未提供凭据';
-  ctx.serverLogger.warn(`🛑 拒绝未授权访问 ${reqId}：${req.method} ${safeUrl}（来自 ${clientIp} · ${reason}）`);
-  res.writeHead(401, { 'Content-Type': 'text/plain' });
-  res.end('Unauthorized: Invalid or missing token. Provide ?token=xxx or Authorization: Bearer xxx');
-  return reason;
+  return rejectUnauthorized(ctx, req, res, reqId, safeUrl, clientIp, reason);
+}
+
+/**
+ * 多租户模式鉴权：token 求 sha256 查哈希索引 → ProfileRuntime；
+ * 旧 authToken（AUTH_TOKEN 环境变量优先于根 config.yaml）映射为隐藏 admin profile。
+ * @returns {object|null} ProfileRuntime；null 表示已写出 401
+ */
+function rejectUnauthorizedRegistryRequest(ctx, req, reqUrl, res, reqId, safeUrl, clientIp) {
+  const providedToken = extractProvidedToken(req, reqUrl);
+  if (!providedToken) {
+    return rejectUnauthorized(ctx, req, res, reqId, safeUrl, clientIp, '未提供凭据');
+  }
+  const hashed = hashToken(providedToken);
+  const runtime = ctx.tokenIndex.get(hashed);
+  if (runtime) {
+    if (runtime.disabled) {
+      rejectUnauthorized(ctx, req, res, reqId, safeUrl, clientIp, '账号已停用');
+      return null;
+    }
+    return runtime;
+  }
+  const legacyToken = process.env.AUTH_TOKEN || ctx.configState.localConfig.authToken;
+  if (legacyToken && safeTokenEqual(providedToken, legacyToken)) {
+    return ctx.legacyProfile;
+  }
+  rejectUnauthorized(ctx, req, res, reqId, safeUrl, clientIp, '凭据不匹配');
+  return null;
+}
+
+/** 非 admin profile 的参数收窄清单（os 仍允许用于 UA 变体） */
+const RESTRICTED_PROFILE_PARAMS = Object.freeze(['url', 'config', 'refresh', 'force', 'debug', 'mode']);
+
+function findRestrictedProfileParam(reqUrl) {
+  for (const param of RESTRICTED_PROFILE_PARAMS) {
+    if (reqUrl.searchParams.has(param)) return param;
+  }
+  return null;
+}
+
+function rejectProfileRestrictedParams(res, param) {
+  res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end(`Forbidden: parameter "${param}" is only available to admin profiles.`);
 }
 
 /**
@@ -544,11 +918,15 @@ function rejectUnauthorizedRequest(ctx, req, reqUrl, res, reqId, safeUrl, client
  * @returns {Promise<{handled: boolean, userConfig?: object}>}
  *   handled=true 表示已直接写出 400 / 403 响应，调用方应立即返回。
  */
-async function resolveRequestUserConfig(ctx, res, configUrl, subUrls, { enableUrlParams, paramsAllowed }) {
-  const localConfig = ctx.configState.localConfig;
-  const securityLimits = localConfig.security || {};
+async function resolveRequestUserConfig(ctx, res, configUrl, subUrls, { enableUrlParams, paramsAllowed, runtime = null }) {
+  const activeRuntime = runtime || ctx.legacyProfile;
+  const isProfile = activeRuntime && activeRuntime.profileMode === true;
+  const securityLimits = ctx.configState.localConfig.security || {};
+  const effectiveLimits = isProfile
+    ? { ...securityLimits, maxSubscriptionUrls: effectiveProfileMaxSubscriptions(ctx, activeRuntime) }
+    : securityLimits;
 
-  const urlLimitErr = validateRequestLimits({ subscriptionUrls: subUrls, limits: securityLimits });
+  const urlLimitErr = validateRequestLimits({ subscriptionUrls: subUrls, limits: effectiveLimits });
   if (urlLimitErr) {
     res.writeHead(400, { 'Content-Type': 'text/plain' });
     res.end(`Bad Request: ${urlLimitErr.message}`);
@@ -585,6 +963,14 @@ async function resolveRequestUserConfig(ctx, res, configUrl, subUrls, { enableUr
       return { handled: true };
     }
     userConfig = hardened.config;
+    if (isProfile) {
+      const remoteSubs = Array.isArray(userConfig.subscriptions) ? userConfig.subscriptions : [];
+      if (remoteSubs.length > effectiveLimits.maxSubscriptionUrls) {
+        res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end(`Bad Request: Too many subscription URLs: ${remoteSubs.length} > ${effectiveLimits.maxSubscriptionUrls}`);
+        return { handled: true };
+      }
+    }
     if (hardened.strippedKeys.length > 0) {
       const preview = hardened.strippedKeys.slice(0, 8).join(', ');
       const seenTimes = remoteConfigAuditGate(`remote|${configUrl}|${[...hardened.strippedKeys].sort().join(',')}`);
@@ -612,9 +998,16 @@ async function resolveRequestUserConfig(ctx, res, configUrl, subUrls, { enableUr
       return { handled: true };
     }
     // localConfig 可能在 SSRF 预检的 await 期间被并发热重载更新：展开时必须现读现取
-    return { handled: false, userConfig: { ...ctx.configState.localConfig, subscriptions: subUrls.map(u => ({ url: u })) } };
+    return {
+      handled: false,
+      userConfig: { ...activeRuntime.configState.localConfig, subscriptions: subUrls.map(u => ({ url: u })) }
+    };
   }
 
+  const localConfig = activeRuntime.configState.localConfig;
+  if (isProfile) {
+    return { handled: false, userConfig: localConfig };
+  }
   if (Object.keys(localConfig).length > 0) {
     return { handled: false, userConfig: localConfig };
   }
@@ -633,7 +1026,11 @@ async function resolveRequestUserConfig(ctx, res, configUrl, subUrls, { enableUr
  * @returns {{handled: boolean, osTypePatch?: string|null}}
  *   handled=true 表示已直接写出 400 / 403 响应，调用方应立即返回。
  */
-function resolveOsVariantPatch(ctx, res, reqUrl, { enableUrlParams, paramsAllowed, userAgent, clientIpForLog }) {
+function resolveOsVariantPatch(ctx, res, reqUrl, { enableUrlParams, paramsAllowed, userAgent, clientIpForLog, runtime = null }) {
+  const activeRuntime = runtime || ctx.legacyProfile;
+  const osConfig = activeRuntime && activeRuntime.profileMode
+    ? activeRuntime.configState.localConfig
+    : ctx.configState.localConfig;
   const osParamRaw = reqUrl.searchParams.get('os');
   if (osParamRaw !== null && !paramsAllowed) {
     respondParamsForbidden(res, enableUrlParams);
@@ -650,7 +1047,7 @@ function resolveOsVariantPatch(ctx, res, reqUrl, { enableUrlParams, paramsAllowe
     return { handled: false, osTypePatch: UA_OS_PARAM_TO_OSTYPE[osParam] };
   }
 
-  const { patterns, warnings } = resolveUaVariantPatterns(ctx.configState.localConfig.uaVariantPatterns);
+  const { patterns, warnings } = resolveUaVariantPatterns(osConfig.uaVariantPatterns);
   for (const message of [...new Set(warnings)]) {
     const seenTimes = uaPatternAuditGate(message);
     if (seenTimes === 1) {
@@ -673,15 +1070,15 @@ function resolveOsVariantPatch(ctx, res, reqUrl, { enableUrlParams, paramsAllowe
  *
  * @returns {string[]} 参与交付期直连规则推导的请求 Host 列表
  */
-function resolveRequestHostPolicy(ctx, req, authToken) {
+function resolveRequestHostPolicy(ctx, req, authenticated) {
   const reqHost = getRequestHost(req);
   const allowedHosts = normalizeSubDomains(ctx.configState.localConfig.allowedHosts);
   const hostResolution = resolveRequestHosts({
     rawHost: reqHost,
     allowedHosts,
     boundLoopback: ctx.boundLoopback,
-    // 已通过 authToken 鉴权的请求方是持票人：允许自动嗅探 Host，保持直连规则自适应
-    authenticated: !!authToken
+    // 已通过鉴权的请求方是持票人：允许自动嗅探 Host，保持直连规则自适应
+    authenticated: !!authenticated
   });
   if (hostResolution.reason === 'not-allowed') {
     const preview = hostResolution.rejected.slice(0, 4).join(', ');
@@ -708,7 +1105,9 @@ function resolveRequestHostPolicy(ctx, req, authToken) {
  *
  * @returns {boolean} 是否绕过缓存强制回源
  */
-function resolveForceRefresh(ctx, reqUrl, configUrl, subUrls, clientIpForLog) {
+function resolveForceRefresh(ctx, reqUrl, configUrl, subUrls, clientIpForLog, runtime = null) {
+  const activeRuntime = runtime || ctx.legacyProfile;
+  const refreshTimes = activeRuntime.lastRefreshTimes || ctx.lastRefreshTimes;
   const isRefreshParam = reqUrl.searchParams.get('refresh') === '1' || reqUrl.searchParams.get('force') === '1';
   const refreshCooldownSec = typeof ctx.configState.localConfig.refreshCooldown === 'number'
     ? Math.max(0, ctx.configState.localConfig.refreshCooldown)
@@ -718,17 +1117,17 @@ function resolveForceRefresh(ctx, reqUrl, configUrl, subUrls, clientIpForLog) {
   if (isRefreshParam) {
     const refreshKey = configUrl || (subUrls.length > 0 ? subUrls.join(',') : 'local');
     const now = Date.now();
-    const lastTime = ctx.lastRefreshTimes.get(refreshKey) || 0;
+    const lastTime = refreshTimes.get(refreshKey) || 0;
     const elapsedSec = (now - lastTime) / 1000;
 
     if (refreshCooldownSec > 0 && elapsedSec < refreshCooldownSec) {
       const remainingSec = Math.ceil(refreshCooldownSec - elapsedSec);
       ctx.serverLogger.info(`⏳ 刷新冷却中（剩余 ${formatDuration(remainingSec * 1000)}），直接返回最新缓存 <- ${clientIpForLog}`);
     } else {
-      ctx.lastRefreshTimes.set(refreshKey, now);
-      if (ctx.lastRefreshTimes.size > 200) {
-        ctx.lastRefreshTimes.clear();
-        ctx.lastRefreshTimes.set(refreshKey, now);
+      refreshTimes.set(refreshKey, now);
+      if (refreshTimes.size > 200) {
+        refreshTimes.clear();
+        refreshTimes.set(refreshKey, now);
       }
       forceRefresh = true;
       ctx.serverLogger.info(`🔄 收到强制刷新请求，绕过缓存直接回源 <- ${clientIpForLog}`);
@@ -763,13 +1162,17 @@ function resolveOutputMode(res, rawMode) {
  *
  * @returns {Promise<{result: object, actualCacheStatus: string, servedMeta: object}>}
  */
-async function runProfileBuild(ctx, { userConfig, outputMode, forceRefresh, debugMode, localOnly }) {
-  const buildLogger = ctx.serverLogger.child('Server');
+async function runProfileBuild(ctx, { userConfig, outputMode, forceRefresh, debugMode, localOnly, runtime = null }) {
+  const activeRuntime = runtime || ctx.legacyProfile;
+  const isProfile = activeRuntime && activeRuntime.profileMode === true;
+  const buildLogger = isProfile
+    ? ctx.serverLogger.child(`Server:${activeRuntime.id}`)
+    : ctx.serverLogger.child('Server');
 
   // 捕获引擎本次实际采用的缓存状态与产物健康元数据
   let actualCacheStatus = 'bypass';
   let servedMeta = { degraded: false, failedTags: [], staleTags: [] };
-  const result = await buildProfile(userConfig, {
+  const buildOptions = {
     production: true,
     debug: debugMode,
     mode: outputMode,
@@ -787,7 +1190,7 @@ async function runProfileBuild(ctx, { userConfig, outputMode, forceRefresh, debu
     },
     onBuildOutcome: (outcome) => {
       if (localOnly) {
-        recordBuildHealth(ctx.buildHealth, outcome);
+        recordBuildHealth(activeRuntime.buildHealth, outcome);
       }
       if (outcome) {
         servedMeta = {
@@ -797,7 +1200,14 @@ async function runProfileBuild(ctx, { userConfig, outputMode, forceRefresh, debu
         };
       }
     }
-  });
+  };
+  if (isProfile) {
+    buildOptions.profileMode = true;
+    buildOptions.pipelineRuntime = activeRuntime.pipelineRuntime;
+    buildOptions.profileId = activeRuntime.id;
+    if (activeRuntime.resilience) buildOptions.resilience = activeRuntime.resilience;
+  }
+  const result = await buildProfile(userConfig, buildOptions);
   return { result, actualCacheStatus, servedMeta };
 }
 
@@ -807,8 +1217,9 @@ async function runProfileBuild(ctx, { userConfig, outputMode, forceRefresh, debu
  *
  * @returns {{yamlStr: string, headers: object}}
  */
-function composeDeliveryResponse(ctx, { result, userConfig, outputMode, actualCacheStatus, servedMeta, localOnly, requestHosts }) {
-  const buildHealth = ctx.buildHealth;
+function composeDeliveryResponse(ctx, { result, userConfig, outputMode, actualCacheStatus, servedMeta, localOnly, requestHosts, runtime = null }) {
+  const activeRuntime = runtime || ctx.legacyProfile;
+  const buildHealth = activeRuntime.buildHealth;
   const { userInfo } = result;
   let yamlStr = result.yamlStr;
 
@@ -865,41 +1276,129 @@ function composeDeliveryResponse(ctx, { result, userConfig, outputMode, actualCa
 
 // ─── HTTP 端点 ─────────────────────────────────────────────────────────────
 
+/** 多租户聚合缓存指标：全局单例（隐藏管理员）+ 各 registry profile 独立缓存之和 */
+function aggregateCacheStats(ctx) {
+  const legacyStats = getProfileCacheStats();
+  let hits = legacyStats.hits;
+  let misses = legacyStats.misses;
+  let size = legacyStats.size;
+  for (const runtime of ctx.profiles.values()) {
+    if (!runtime.pipelineRuntime) continue;
+    const stats = getProfileCacheStats(runtime.pipelineRuntime.cache);
+    hits += stats.hits;
+    misses += stats.misses;
+    size += stats.size;
+  }
+  const lookups = hits + misses;
+  return {
+    hits,
+    misses,
+    lookups,
+    hitRate: lookups > 0 ? Number((hits / lookups).toFixed(4)) : 0,
+    size
+  };
+}
+
+/** 生成单个 profile 的健康快照（仅管理员可见，不携带订阅 URL 或错误细节） */
+function describeRuntimeHealth(runtime) {
+  const cfg = (runtime.configState && runtime.configState.localConfig) || {};
+  const enabledSubs = Array.isArray(cfg.subscriptions)
+    ? cfg.subscriptions.filter(s => s && s.enabled !== false).length
+    : 0;
+  const bh = runtime.buildHealth || createBuildHealthSnapshot();
+  return {
+    id: runtime.id,
+    name: runtime.name,
+    role: runtime.role,
+    disabled: runtime.disabled === true,
+    activeBuilds: runtime.activeBuilds || 0,
+    limits: { ...(runtime.limits || {}) },
+    subscriptions: {
+      enabled: enabledSubs,
+      lastBuildAt: bh.lastBuildAt ? new Date(bh.lastBuildAt).toISOString() : null,
+      lastBuildOk: bh.lastBuildOk,
+      degraded: bh.degraded,
+      usableSubCount: bh.usableSubCount,
+      failedSubCount: bh.failedSubCount,
+      staleSubCount: bh.staleSubCount,
+      hasFailedSub: bh.hasFailedSub,
+      hasTerminalFailure: bh.hasTerminalFailure
+    },
+    cache: runtime.pipelineRuntime
+      ? getProfileCacheStats(runtime.pipelineRuntime.cache)
+      : getProfileCacheStats()
+  };
+}
+
+/** 判定 token 是否为多租户管理员（registry 内启用的 admin profile 或旧 authToken） */
+function isRegistryAdminToken(ctx, token) {
+  if (!token) return false;
+  const runtime = ctx.tokenIndex.get(hashToken(token));
+  if (runtime) return runtime.role === 'admin' && !runtime.disabled;
+  const legacyToken = process.env.AUTH_TOKEN || ctx.configState.localConfig.authToken;
+  return Boolean(legacyToken && safeTokenEqual(token, legacyToken));
+}
+
 /**
  * 探活端点（/healthz 与 /ping）：输出服务运行状态、并发占用、
  * Profile SWR 缓存命中率与订阅健康聚合视图。
+ * - 未启用 registry：保持历史响应结构逐字段不变；
+ * - 启用 registry：无凭据 / 普通用户仅返回全局聚合；admin token 额外返回各 profile 健康快照。
  */
-function handleHealthCheck(ctx, res) {
+function handleHealthCheck(ctx, req, res, reqUrl) {
   const localConfig = ctx.configState.localConfig;
-  const buildHealth = ctx.buildHealth;
-  const enabledSubs = Array.isArray(localConfig.subscriptions)
-    ? localConfig.subscriptions.filter(s => s && s.enabled !== false).length
-    : 0;
-  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify({
+  const effectiveMaxConcurrent = Number(localConfig.maxConcurrentBuilds) > 0
+    ? Number(localConfig.maxConcurrentBuilds)
+    : ctx.maxConcurrentBuilds;
+
+  if (!ctx.registry.enabled) {
+    const buildHealth = ctx.buildHealth;
+    const enabledSubs = Array.isArray(localConfig.subscriptions)
+      ? localConfig.subscriptions.filter(s => s && s.enabled !== false).length
+      : 0;
+    res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({
+      status: ctx.runtime.isShuttingDown ? 'shutting_down' : 'ok',
+      service: 'Mihomo-Toolkit',
+      version: pkg.version,
+      uptime: Math.floor(process.uptime()),
+      activeBuilds: ctx.runtime.activeBuilds,
+      maxConcurrentBuilds: effectiveMaxConcurrent,
+      // Profile SWR 缓存命中率（进程生命周期累计）
+      cache: getProfileCacheStats(),
+      // 订阅健康度（聚合视图，不暴露逐条 URL 明文与上游错误细节）
+      subscriptions: {
+        enabled: enabledSubs,
+        lastBuildAt: buildHealth.lastBuildAt ? new Date(buildHealth.lastBuildAt).toISOString() : null,
+        lastBuildOk: buildHealth.lastBuildOk,
+        degraded: buildHealth.degraded,
+        usableSubCount: buildHealth.usableSubCount,
+        failedSubCount: buildHealth.failedSubCount,
+        staleSubCount: buildHealth.staleSubCount,
+        hasFailedSub: buildHealth.hasFailedSub,
+        hasTerminalFailure: buildHealth.hasTerminalFailure
+      }
+    }));
+    return;
+  }
+
+  const token = extractProvidedToken(req, reqUrl);
+  const isAdmin = isRegistryAdminToken(ctx, token);
+  const payload = {
     status: ctx.runtime.isShuttingDown ? 'shutting_down' : 'ok',
     service: 'Mihomo-Toolkit',
     version: pkg.version,
     uptime: Math.floor(process.uptime()),
     activeBuilds: ctx.runtime.activeBuilds,
-    maxConcurrentBuilds: Number(localConfig.maxConcurrentBuilds) > 0
-      ? Number(localConfig.maxConcurrentBuilds)
-      : ctx.maxConcurrentBuilds,
-    // Profile SWR 缓存命中率（进程生命周期累计）
-    cache: getProfileCacheStats(),
-    // 订阅健康度（聚合视图，不暴露逐条 URL 明文与上游错误细节）
-    subscriptions: {
-      enabled: enabledSubs,
-      lastBuildAt: buildHealth.lastBuildAt ? new Date(buildHealth.lastBuildAt).toISOString() : null,
-      lastBuildOk: buildHealth.lastBuildOk,
-      degraded: buildHealth.degraded,
-      usableSubCount: buildHealth.usableSubCount,
-      failedSubCount: buildHealth.failedSubCount,
-      staleSubCount: buildHealth.staleSubCount,
-      hasFailedSub: buildHealth.hasFailedSub,
-      hasTerminalFailure: buildHealth.hasTerminalFailure
-    }
-  }));
+    maxConcurrentBuilds: effectiveMaxConcurrent,
+    // 聚合缓存指标（不含各 profile 列表/订阅数量/失败标签）
+    cache: aggregateCacheStats(ctx)
+  };
+  if (isAdmin) {
+    payload.profiles = Array.from(ctx.profiles.values()).map(describeRuntimeHealth);
+  }
+  res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+  res.end(JSON.stringify(payload));
 }
 
 /**
@@ -934,7 +1433,10 @@ async function handleSubscriptionRequest(ctx, req, res, reqUrl) {
 
   if (rejectIfOverloaded(ctx, req, res, reqId)) return;
   ctx.runtime.activeBuilds++;
+  let countedProfileRuntime = null;
   try {
+    // 热重载：registry 优先于鉴权（账号增删改即时生效），根配置持续维护服务端级策略
+    reloadRegistryIfChanged(ctx);
     ctx.configState.localConfig = await getOrReloadConfig(ctx);
 
     const clientIp = resolveClientIp(req, normalizeProxyRules(ctx.configState.localConfig.trustedProxies));
@@ -943,8 +1445,25 @@ async function handleSubscriptionRequest(ctx, req, res, reqUrl) {
     const userAgent = (req.headers && req.headers['user-agent']) || 'unknown';
     const safeUrl = describeRequestUrl(reqUrl);
 
-    const authToken = process.env.AUTH_TOKEN || ctx.configState.localConfig.authToken;
-    if (authToken && rejectUnauthorizedRequest(ctx, req, reqUrl, res, reqId, safeUrl, clientIp, authToken)) return;
+    let activeRuntime = ctx.legacyProfile;
+    let authenticated = false;
+    if (ctx.registry.enabled) {
+      // 多租户：始终要求凭据；哈希索引命中启用的 profile，旧 authToken 映射隐藏管理员
+      activeRuntime = rejectUnauthorizedRegistryRequest(ctx, req, reqUrl, res, reqId, safeUrl, clientIp);
+      if (!activeRuntime) return;
+      authenticated = true;
+    } else {
+      const authToken = process.env.AUTH_TOKEN || ctx.configState.localConfig.authToken;
+      if (authToken && rejectUnauthorizedRequest(ctx, req, reqUrl, res, reqId, safeUrl, clientIp, authToken)) return;
+      authenticated = !!authToken;
+    }
+
+    // 每 profile 并发上限（隐藏管理员仅受全局上限约束，不重复设卡）
+    if (activeRuntime.profileMode) {
+      if (rejectIfProfileOverloaded(ctx, activeRuntime, req, res, reqId)) return;
+      activeRuntime.activeBuilds++;
+      countedProfileRuntime = activeRuntime;
+    }
 
     // 鉴权通过后才输出请求行：未授权请求只保留一条拒绝日志，避免被扫描器刷屏
     ctx.serverLogger.info(`🌐 收到订阅请求 ${reqId}：${req.method} ${safeUrl}（来自 ${clientIpForLog}）`);
@@ -952,17 +1471,55 @@ async function handleSubscriptionRequest(ctx, req, res, reqUrl) {
       ctx.serverLogger.debug(`🔍 客户端信息 ${reqId}：${clientIp} · User-Agent: ${userAgent}`);
     }
 
-    // 参数化请求属于「外部可控输入」入口：非回环监听且未配置 authToken 时一律 fail-closed
+    // 非 admin profile 的参数收窄：仅允许 ?os=（UA 变体），参数化入口一律 403
+    if (ctx.registry.enabled && activeRuntime.role !== 'admin') {
+      const restrictedParam = findRestrictedProfileParam(reqUrl);
+      if (restrictedParam) {
+        rejectProfileRestrictedParams(res, restrictedParam);
+        return;
+      }
+    }
+
+    // profile 用户层配置热重载 + fail-closed 拒绝坏配置 / 超配额
+    if (activeRuntime.profileMode) {
+      await getOrReloadProfileConfig(ctx, activeRuntime);
+      if (activeRuntime.configState.loadError) {
+        ctx.serverLogger.warn(`⚠️ profile「${activeRuntime.id}」配置无效，已拒绝请求 ${reqId}`);
+        res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '5' });
+        res.end('Service Unavailable: profile configuration is invalid. See server logs for details.');
+        return;
+      }
+      const profileConfig = activeRuntime.configState.localConfig || {};
+      if (Array.isArray(profileConfig.subscriptions) &&
+          profileConfig.subscriptions.length > effectiveProfileMaxSubscriptions(ctx, activeRuntime)) {
+        ctx.serverLogger.warn(`⚠️ profile「${activeRuntime.id}」订阅数超过生效配额，已拒绝请求 ${reqId}`);
+        res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Retry-After': '5' });
+        res.end('Service Unavailable: profile configuration is invalid. See server logs for details.');
+        return;
+      }
+    }
+
+    // 参数化请求属于「外部可控输入」入口：非回环监听且未鉴权时一律 fail-closed
     const enableUrlParams = ctx.configState.localConfig.enableUrlParams !== false;
-    const paramsAllowed = enableUrlParams && (ctx.boundLoopback || !!authToken);
+    const paramsAllowed = enableUrlParams && (ctx.boundLoopback || authenticated);
 
     const configUrl = reqUrl.searchParams.get('config');
     const subUrls = reqUrl.searchParams.getAll('url');
-    const configResolution = await resolveRequestUserConfig(ctx, res, configUrl, subUrls, { enableUrlParams, paramsAllowed });
+    const configResolution = await resolveRequestUserConfig(ctx, res, configUrl, subUrls, {
+      enableUrlParams,
+      paramsAllowed,
+      runtime: activeRuntime
+    });
     if (configResolution.handled) return;
     let userConfig = configResolution.userConfig;
 
-    const osResolution = resolveOsVariantPatch(ctx, res, reqUrl, { enableUrlParams, paramsAllowed, userAgent, clientIpForLog });
+    const osResolution = resolveOsVariantPatch(ctx, res, reqUrl, {
+      enableUrlParams,
+      paramsAllowed,
+      userAgent,
+      clientIpForLog,
+      runtime: activeRuntime
+    });
     if (osResolution.handled) return;
     if (osResolution.osTypePatch !== null && osResolution.osTypePatch !== userConfig.osType) {
       userConfig = { ...userConfig, osType: osResolution.osTypePatch };
@@ -971,10 +1528,10 @@ async function handleSubscriptionRequest(ctx, req, res, reqUrl) {
     // 请求 Host 不进入构建输入，也不进入 L2 缓存键：
     // 缓存产物保持 Host 无关（cron / 预热 / 各客户端共享同一内容键），
     // Host 派生的直连规则与 fake-ip-filter 在交付期由 delivery-overlay 叠加。
-    const requestHosts = resolveRequestHostPolicy(ctx, req, authToken);
+    const requestHosts = resolveRequestHostPolicy(ctx, req, authenticated);
 
     const debugMode = reqUrl.searchParams.get('debug') === '1';
-    const forceRefresh = resolveForceRefresh(ctx, reqUrl, configUrl, subUrls, clientIpForLog);
+    const forceRefresh = resolveForceRefresh(ctx, reqUrl, configUrl, subUrls, clientIpForLog, activeRuntime);
 
     const modeResolution = resolveOutputMode(res, reqUrl.searchParams.get('mode') || userConfig.outputMode);
     if (modeResolution.handled) return;
@@ -986,7 +1543,8 @@ async function handleSubscriptionRequest(ctx, req, res, reqUrl) {
       outputMode,
       forceRefresh,
       debugMode,
-      localOnly
+      localOnly,
+      runtime: activeRuntime
     });
 
     const delivery = composeDeliveryResponse(ctx, {
@@ -996,7 +1554,8 @@ async function handleSubscriptionRequest(ctx, req, res, reqUrl) {
       actualCacheStatus,
       servedMeta,
       localOnly,
-      requestHosts
+      requestHosts,
+      runtime: activeRuntime
     });
     responseCacheStatus = delivery.headers['X-Cache'];
     res.writeHead(200, delivery.headers);
@@ -1013,6 +1572,7 @@ async function handleSubscriptionRequest(ctx, req, res, reqUrl) {
     res.end('Server Internal Error: profile build failed. See server logs for details.');
   } finally {
     ctx.runtime.activeBuilds--;
+    if (countedProfileRuntime) countedProfileRuntime.activeBuilds--;
   }
 }
 
@@ -1025,7 +1585,7 @@ function createRequestHandler(ctx) {
     const reqUrl = new URL(req.url, `http://localhost:${ctx.port}`);
 
     if (reqUrl.pathname === '/healthz' || reqUrl.pathname === '/ping') {
-      handleHealthCheck(ctx, res);
+      handleHealthCheck(ctx, req, res, reqUrl);
       return;
     }
 
@@ -1196,19 +1756,75 @@ function scheduleBackgroundTasks(server, ctx) {
   const { serverLogger, options } = ctx;
   const localConfig = ctx.configState.localConfig;
 
-  const hasLocalSubs = Array.isArray(localConfig.subscriptions) && localConfig.subscriptions.length > 0;
   const enableWarmup = options.enableWarmup ?? (localConfig.enableWarmup === true || (Number(localConfig.autoRefreshInterval) > 0 && localConfig.enableWarmup !== false));
-  if (enableWarmup && hasLocalSubs) {
-    setImmediate(async () => {
-      await runGuardedBackgroundRefresh(ctx, 'Warmup', '🔥 服务已启动，后台预热订阅快照');
-    });
+  const autoRefreshIntervalSec = Number(options.autoRefreshInterval ?? localConfig.autoRefreshInterval) || 0;
+
+  // 未启用 registry：保持既有单调度器语义不变
+  if (!ctx.registry.enabled) {
+    const hasLocalSubs = Array.isArray(localConfig.subscriptions) && localConfig.subscriptions.length > 0;
+    if (enableWarmup && hasLocalSubs) {
+      setImmediate(async () => {
+        await runGuardedBackgroundRefresh(ctx, 'Warmup', '🔥 服务已启动，后台预热订阅快照');
+      });
+    }
+
+    if (autoRefreshIntervalSec > 0 && hasLocalSubs) {
+      serverLogger.info(`⏰ 已启用后台自动轮询（每 ${formatDuration(autoRefreshIntervalSec * 1000)} 回源一次）`);
+      const intervalId = setInterval(async () => {
+        await runGuardedBackgroundRefresh(ctx, 'Cron', `⏰ 触发后台定时更新（每 ${formatDuration(autoRefreshIntervalSec * 1000)}）`);
+      }, autoRefreshIntervalSec * 1000);
+      intervalId.unref?.();
+      server.on('close', () => clearInterval(intervalId));
+    }
+    return;
   }
 
-  const autoRefreshIntervalSec = Number(options.autoRefreshInterval ?? localConfig.autoRefreshInterval) || 0;
-  if (autoRefreshIntervalSec > 0 && hasLocalSubs) {
+  // 多租户：单个调度器按 profile 扫描（含隐藏管理员），每 profile 独立防重叠标志
+  const runtimeKey = (runtime) => (runtime.isLegacy ? '__legacy__' : runtime.id);
+  const activeRuntimes = () => {
+    const list = [ctx.legacyProfile];
+    for (const runtime of ctx.profiles.values()) {
+      if (!runtime.disabled) list.push(runtime);
+    }
+    return list;
+  };
+
+  const warmedIds = new Set();
+  let warmupScanRunning = false;
+  const warmupPending = async () => {
+    if (!enableWarmup || warmupScanRunning) return;
+    warmupScanRunning = true;
+    try {
+      for (const runtime of activeRuntimes()) {
+        const key = runtimeKey(runtime);
+        if (warmedIds.has(key)) continue;
+        if (runtime.profileMode && runtime.configState.loadError) {
+          warmedIds.add(key);
+          continue;
+        }
+        const cfg = await getOrReloadConfig(ctx, runtime);
+        warmedIds.add(key);
+        if (!Array.isArray(cfg.subscriptions) || cfg.subscriptions.length === 0) continue;
+        // 单个 profile 预热失败不影响其余 profile，且不阻塞后续扫描
+        runGuardedBackgroundRefresh(ctx, 'Warmup', '🔥 服务已启动，后台预热订阅快照', runtime).catch(() => {});
+      }
+    } finally {
+      warmupScanRunning = false;
+    }
+  };
+
+  const runCronScan = () => {
+    const message = `⏰ 触发后台定时更新（每 ${formatDuration(autoRefreshIntervalSec * 1000)}）`;
+    for (const runtime of activeRuntimes()) {
+      runGuardedBackgroundRefresh(ctx, 'Cron', message, runtime).catch(() => {});
+    }
+  };
+
+  setImmediate(() => { warmupPending(); });
+  if (autoRefreshIntervalSec > 0) {
     serverLogger.info(`⏰ 已启用后台自动轮询（每 ${formatDuration(autoRefreshIntervalSec * 1000)} 回源一次）`);
-    const intervalId = setInterval(async () => {
-      await runGuardedBackgroundRefresh(ctx, 'Cron', `⏰ 触发后台定时更新（每 ${formatDuration(autoRefreshIntervalSec * 1000)}）`);
+    const intervalId = setInterval(() => {
+      warmupPending().finally(() => runCronScan());
     }, autoRefreshIntervalSec * 1000);
     intervalId.unref?.();
     server.on('close', () => clearInterval(intervalId));
@@ -1226,20 +1842,34 @@ function startServer(options = {}) {
   const { localConfig, lastConfigMtime } = loadInitialConfigState(options, CONFIG_PATH);
   const serverLogger = createServerLogger(options, localConfig);
 
+  // 多租户账号登记表：registry.yaml 存在则启用；解析失败拒绝启动（fail-closed）
+  const profilesDir = resolveProfilesDir({ profilesDir: options.profilesDir, env: process.env });
+  let initialRegistry;
+  try {
+    initialRegistry = loadRegistry(profilesDir);
+  } catch (err) {
+    serverLogger.error(`❌ 账号登记表无法加载：${path.join(profilesDir, 'registry.yaml')}：${err.message}`);
+    throw err;
+  }
+
   // 最近一次构建的订阅健康快照：供 /healthz 输出订阅连通度（避免暴露逐条 URL 明文与错误细节）
-  const buildHealth = {
-    lastBuildAt: 0,
-    lastBuildOk: false,
-    hasFailedSub: false,
-    hasTerminalFailure: false,
-    degraded: false,
-    usableSubCount: 0,
-    failedSubCount: 0,
-    staleSubCount: 0,
-    // 仅保留订阅标识用于交付期降级提示，绝不携带 URL
-    failedTags: [],
-    staleTags: []
-  };
+  const buildHealth = createBuildHealthSnapshot();
+  const configState = { localConfig, lastConfigMtime, reloadFlight: null };
+  const legacyProfile = createProfileRuntime({
+    id: '__legacy__',
+    name: 'legacy-admin',
+    role: 'admin',
+    isLegacy: true,
+    profileMode: false,
+    configPath: CONFIG_PATH,
+    configState,
+    buildHealth,
+    lastRefreshTimes: new Map(),
+    limits: {
+      maxConcurrentBuilds: Number(localConfig.maxConcurrentBuilds) > 0 ? Number(localConfig.maxConcurrentBuilds) : 8,
+      maxSubscriptions: DEFAULT_REQUEST_LIMITS.maxSubscriptionUrls
+    }
+  });
 
   // 各阶段共享的设置通道：启动期不可变项 + 显式可变运行态（configState / runtime）
   const ctx = {
@@ -1252,14 +1882,36 @@ function startServer(options = {}) {
     maxConcurrentBuilds: Number(localConfig.maxConcurrentBuilds) > 0 ? Number(localConfig.maxConcurrentBuilds) : 8,
     serverLogger,
     // 配置热重载状态：localConfig / lastConfigMtime / reloadFlight 由 getOrReloadConfig 维护
-    configState: { localConfig, lastConfigMtime, reloadFlight: null },
+    configState,
     // 请求运行态：并发构建计数、访问日志序号、关停与后台刷新标志
-    runtime: { activeBuilds: 0, requestSeq: 0, isShuttingDown: false, isBackgroundRefreshing: false },
+    runtime: {
+      activeBuilds: 0,
+      requestSeq: 0,
+      isShuttingDown: false,
+      isBackgroundRefreshing: false,
+      isBackgroundRefreshingByProfile: new Map()
+    },
     buildHealth,
     // 刷新冷却键：refreshKey -> 上次强制刷新时间
-    lastRefreshTimes: new Map(),
+    lastRefreshTimes: legacyProfile.lastRefreshTimes,
+    // 隐藏管理员（旧 authToken）运行态 + 多租户 profile / token 哈希索引
+    legacyProfile,
+    profiles: new Map(),
+    tokenIndex: new Map(),
+    registry: {
+      enabled: initialRegistry.exists,
+      dir: profilesDir,
+      path: path.join(profilesDir, 'registry.yaml'),
+      appliedMtime: 0,
+      missingLogged: false
+    },
     overloadAuditGate: createRepeatGate(50)
   };
+
+  if (ctx.registry.enabled) {
+    applyRegistryState(ctx, initialRegistry);
+    serverLogger.info(`👥 多租户模式已启用（${ctx.profiles.size} 个 profile · ${ctx.registry.path}）`);
+  }
 
   const server = http.createServer(createRequestHandler(ctx));
   attachGracefulShutdown(server, ctx);

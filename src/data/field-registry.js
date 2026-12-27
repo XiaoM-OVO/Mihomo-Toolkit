@@ -4,11 +4,12 @@
  * -----------------------------------------------------------------------------
  * 本模块属于 `src/data/` 只读数据层：**纯数据、零副作用、零 I/O**。
  *
- * 它回答的唯一问题是「**本程序有哪些字段**」，并为每个字段一次性声明四件事：
+ * 它回答的唯一问题是「**本程序有哪些字段**」，并为每个字段一次性声明五件事：
  *   1. `default`  —— 出厂默认值（安全姿态的一部分：默认值被误改＝漏洞）
  *   2. `type`     —— 值域类型（文档与后续校验依据）
- *   3. `merge`    —— 与用户配置的合并语义：`override`(覆盖) ｜ `additive`(只增不减)
+ *   3. `merge`    —— 与用户配置的合并语义：`override`(覆盖) ｜ `additive`(只增不减)`
  *   4. `trust`    —— 谁有权写：`any`(任意来源) ｜ `local`(仅可信本地来源，远程 `?config=` 必剥夺)
+ *   5. `scope`    —— 归属层：`server`(仅管理员可写的服务端级字段) ｜ `profile`(多租户用户层可写字段)；与 `trust` 独立
  *
  * 为什么要把这些元数据集中在这里：
  *   旧实现中「默认值」「字段类型」「远程配置剥夺清单」「文档示例」是四份互不相干的手工清单，
@@ -348,6 +349,41 @@ const FIELDS = [
     doc: '是否允许 ?url= / ?config= 动态传参（代码内兜底 true；非回环监听且未鉴权时仍 fail-closed）' }
 ];
 
+/**
+ * 服务端级字段清单（scope: 'server'）。
+ *
+ * 这些字段描述宿主运行环境（监听/鉴权/反代信任、本机路径与挂载、并发与刷新配额、
+ * 产物输出路径、安全配额、本机控制面 DNS），只能由管理员在 config.yaml / 环境变量中配置，
+ * 不得出现在多租户用户层 profile 配置中（profile 加载器 fail-closed 拒绝）。
+ *
+ * 其余业务字段一律 `scope: 'profile'`，包括 routing / groups / customRuleProviders / pools /
+ * exemptGroups / subscriptions 等——它们虽可能是 `trust: 'local'`（远程 ?config= 必剥离），
+ * 但允许 profile 所有者经管理接口编辑。
+ */
+const SERVER_SCOPE_EXPLICIT_KEYS = new Set([
+  'include', 'servicesConfigFile', 'logLevel',
+  'output', 'maxConcurrentBuilds', 'refreshCooldown', 'autoRefreshInterval',
+  'enableWarmup', 'enableUrlParams', 'redactLevel', 'security',
+  'fetchProxyPort', 'fetchProxyStrategy',
+  'hosts', 'nameserverPolicy', 'trustedHostDomains', 'allowInternalHosts',
+  'allowedHosts', 'trustedProxies', 'authToken'
+]);
+
+for (const field of FIELDS) {
+  const isServer = SERVER_SCOPE_EXPLICIT_KEYS.has(field.key) || field.key.startsWith('dns');
+  field.scope = isServer ? 'server' : 'profile';
+}
+
+/** 服务端级字段名集合（由 scope 派生，默认拒绝用户层写入） */
+const SERVER_SCOPE_FIELDS = Object.freeze(
+  FIELDS.filter(f => f.scope === 'server').map(f => f.key)
+);
+
+/** 用户层可写字段名集合（由 scope 派生） */
+const PROFILE_SCOPE_FIELDS = Object.freeze(
+  FIELDS.filter(f => f.scope === 'profile').map(f => f.key)
+);
+
 /** 字段名 → 声明 索引 */
 const FIELDS_BY_KEY = Object.freeze(
   FIELDS.reduce((acc, f) => { acc[f.key] = f; return acc; }, {})
@@ -439,5 +475,7 @@ module.exports = {
   DEFAULTLESS_FIELDS,
   REMOTE_DENIED_FIELDS,
   REMOTE_ALLOWED_FIELDS,
+  SERVER_SCOPE_FIELDS,
+  PROFILE_SCOPE_FIELDS,
   buildDefaultConfig
 };

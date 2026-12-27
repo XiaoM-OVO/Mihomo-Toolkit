@@ -161,9 +161,10 @@ function withJitter(ms) {
  * @param {boolean} [terminal=false] 是否属于终态失效（401 / 到期 / 流量耗尽），退避期内仍需保持终态语义
  * @returns {{ failures: number, terminalFailures: number, delayMs: number, nextRetryAt: number, lastError: string, terminal: boolean } | null}
  */
-function recordSubFetchFailure(key, error, terminal = false) {
+function recordSubFetchFailure(key, error, terminal = false, backoffMap = subFailureBackoff) {
   if (!key) return null;
-  const prev = subFailureBackoff.get(key);
+  const backoff = backoffMap || subFailureBackoff;
+  const prev = backoff.get(key);
   const failures = (prev ? prev.failures : 0) + 1;
   const prevTerminalFailures = prev ? (prev.terminalFailures || 0) : 0;
   const terminalFailures = terminal ? prevTerminalFailures + 1 : prevTerminalFailures;
@@ -180,13 +181,13 @@ function recordSubFetchFailure(key, error, terminal = false) {
     delayMs = Math.min(SUB_BACKOFF_BASE_MS * Math.pow(2, failures - 1), SUB_BACKOFF_MAX_MS);
   }
 
-  if (subFailureBackoff.size >= SUB_BACKOFF_MAX_ENTRIES && !subFailureBackoff.has(key)) {
-    const oldestKey = subFailureBackoff.keys().next().value;
-    subFailureBackoff.delete(oldestKey);
+  if (backoff.size >= SUB_BACKOFF_MAX_ENTRIES && !backoff.has(key)) {
+    const oldestKey = backoff.keys().next().value;
+    backoff.delete(oldestKey);
   }
 
   // 先删后插：让最近失败的键保持在 Map 末尾，淘汰时优先丢弃最久未更新的记录
-  subFailureBackoff.delete(key);
+  backoff.delete(key);
   const entry = {
     failures,
     terminalFailures,
@@ -195,46 +196,51 @@ function recordSubFetchFailure(key, error, terminal = false) {
     lastError: String((error && error.message) || error || '').slice(0, 200),
     terminal: terminalState
   };
-  subFailureBackoff.set(key, entry);
+  backoff.set(key, entry);
   return entry;
 }
 
 /**
  * 拉取成功后清除该订阅的失败退避状态
  * @param {string} key
+ * @param {Map} [backoffMap] 退避表（默认全局单例；多租户按 profile 隔离）
  */
-function clearSubFetchFailure(key) {
-  if (key) subFailureBackoff.delete(key);
+function clearSubFetchFailure(key, backoffMap = subFailureBackoff) {
+  if (key) (backoffMap || subFailureBackoff).delete(key);
 }
 
 /**
  * 当前是否处于该订阅的失败退避期（仅判定时间戳，不删除记录以保留失败计数）
  * @param {string} key
+ * @param {Map} [backoffMap] 退避表（默认全局单例）
  * @returns {boolean}
  */
-function isSubInFetchBackoff(key) {
-  const state = key ? subFailureBackoff.get(key) : null;
+function isSubInFetchBackoff(key, backoffMap = subFailureBackoff) {
+  const backoff = backoffMap || subFailureBackoff;
+  const state = key ? backoff.get(key) : null;
   return !!state && Date.now() < state.nextRetryAt;
 }
 
 /**
  * 读取订阅失败退避状态（供监控/日志使用）
  * @param {string} key
+ * @param {Map} [backoffMap] 退避表（默认全局单例）
  * @returns {{ failures: number, nextRetryAt: number, lastError: string } | null}
  */
-function getSubFetchBackoff(key) {
-  return key ? subFailureBackoff.get(key) || null : null;
+function getSubFetchBackoff(key, backoffMap = subFailureBackoff) {
+  return key ? (backoffMap || subFailureBackoff).get(key) || null : null;
 }
 
-function pruneSubStaleCache(maxAgeMs = DEFAULT_SUB_STALE_MAX_AGE_MS) {
+function pruneSubStaleCache(maxAgeMs = DEFAULT_SUB_STALE_MAX_AGE_MS, cacheMap = subStaleCache) {
+  const cache = cacheMap || subStaleCache;
   const now = Date.now();
-  for (const [k, v] of subStaleCache) {
-    if (now - v.timestamp > maxAgeMs) subStaleCache.delete(k);
+  for (const [k, v] of cache) {
+    if (now - v.timestamp > maxAgeMs) cache.delete(k);
   }
-  if (subStaleCache.size > SUB_STALE_MAX_ENTRIES) {
-    const sorted = [...subStaleCache.entries()].sort((a, b) => a[1].timestamp - b[1].timestamp);
-    const excess = subStaleCache.size - SUB_STALE_MAX_ENTRIES;
-    for (let i = 0; i < excess; i++) subStaleCache.delete(sorted[i][0]);
+  if (cache.size > SUB_STALE_MAX_ENTRIES) {
+    const sorted = [...cache.entries()].sort((a, b) => a[1].timestamp - b[1].timestamp);
+    const excess = cache.size - SUB_STALE_MAX_ENTRIES;
+    for (let i = 0; i < excess; i++) cache.delete(sorted[i][0]);
   }
 }
 

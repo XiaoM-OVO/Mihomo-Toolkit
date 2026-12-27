@@ -5,7 +5,7 @@
  */
 
 const { DEFAULT_CONFIG } = require('./defaults');
-const { ADDITIVE_FIELDS, ENTRY_NORMALIZERS, REMOVED_FIELDS, mergeBaseline } = require('../data');
+const { ADDITIVE_FIELDS, ENTRY_NORMALIZERS, REMOVED_FIELDS, mergeBaseline, SERVER_SCOPE_FIELDS } = require('../data');
 const { resolveMountPath, readMountFile } = require('./mounts');
 const { expandIncludes } = require('./include');
 const { buildServiceCatalog, buildMemberHints, deepMerge } = require('./catalog');
@@ -14,6 +14,7 @@ const { POOL_NAMES } = require('../data/default-pools');
 const { GROUP_KEYS, groupName } = require('../data/catalog/identity');
 
 const POOL_PREFIX = '@pool:';
+const SERVER_SCOPE_KEY_SET = new Set(SERVER_SCOPE_FIELDS);
 
 /**
  * 时间字段与其历史单位：带单位字符串解析后按此单位回写，纯数字保持原语义。
@@ -225,12 +226,28 @@ function validatePoolReferences(config) {
  * @returns {object} 合并后的最终配置
  */
 function resolveConfig(userConfig = {}, options = {}) {
+  const profileMode = options.profileMode === true;
   // 0. 先展开通用片段挂载（include）：主文件优先、数组并集去重、支持递归 include。
   //    相对路径的基准目录优先取调用方显式传入的 options.baseDir；SDK 跨目录调用**必须**显式传入，
   //    否则回退到 cwd，相对路径片段会按错误的目录解析。CLI / server 在读取配置文件现场已把
   //    挂载路径转成绝对路径（absolutizeMountPaths），此处不再受 cwd 影响。
+  //    多租户用户层（profileMode）半可信：绝不展开 include、不解析任何挂载路径，
+  //    出现 server 字段直接 fail-closed 拒绝（纵深防御，loader 已先校验一次）。
   const baseDir = options.baseDir || process.cwd();
-  const expanded = expandIncludes(userConfig || {}, baseDir);
+  let expanded;
+  if (profileMode) {
+    const raw = userConfig || {};
+    if (typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('[Config] 用户层配置顶层必须是对象');
+    }
+    const violations = Object.keys(raw).filter(key => SERVER_SCOPE_KEY_SET.has(key));
+    if (violations.length > 0) {
+      throw new Error(`[Config] 用户层配置禁止服务端级字段（scope: server）：${violations.join(', ')}`);
+    }
+    expanded = raw;
+  } else {
+    expanded = expandIncludes(userConfig || {}, baseDir);
+  }
   assertNoRemovedFields(expanded);
 
   // 深层合并出厂默认与用户配置：
@@ -240,8 +257,8 @@ function resolveConfig(userConfig = {}, options = {}) {
   const merged = deepMerge(structuredClone(DEFAULT_CONFIG), expanded || {});
   normalizeDurationFields(merged);
 
-  // 1. 处理外部服务配置文件挂载（同上，基准目录与 include 保持一致）
-  const externalFile = merged.servicesConfigFile;
+  // 1. 处理外部服务配置文件挂载（同上，基准目录与 include 保持一致；用户层模式一律禁用）
+  const externalFile = profileMode ? '' : merged.servicesConfigFile;
   if (externalFile) {
     const externalServices = loadExternalServicesConfig(externalFile, baseDir);
     merged.customServices = deepMerge(merged.customServices || {}, externalServices);

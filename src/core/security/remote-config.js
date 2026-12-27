@@ -17,7 +17,8 @@
 
 'use strict';
 
-const { REMOTE_DENIED_FIELDS, REMOTE_ALLOWED_FIELDS } = require('../../data');
+const { REMOTE_DENIED_FIELDS, REMOTE_ALLOWED_FIELDS, INLINE_URI_SCHEMES: INLINE_URI_SCHEME_LIST } = require('../../data');
+const { INLINE_URI_SCHEMES } = require('../../data/security-baselines');
 const { isPrivateIp, isPrivateIPv6 } = require('../../infra/ip');
 
 /**
@@ -40,17 +41,10 @@ const ALLOWED_SET = new Set(REMOTE_CONFIG_ALLOWED_KEYS);
 /**
  * 远程配置中允许出现的内联节点 scheme。
  *
- * `subscriptions[].uri` 是「内联订阅内容」（`src/pipeline/ingestion.js` 里直接当
- * `content` 解析，**不读文件**），但它仍是不可信输入：`file://` / `javascript:` 之类的
- * scheme 会把语义不明的字符串送进解析器。这里只放行解析器注册表里真实存在的协议，
- * 与 `src/io/parsers/index.js` 的 `registerParser(...)` 一一对应（新增协议时同步维护）。
- *
- * 注意：不带 scheme 的纯 base64 订阅块照常放行——base64 字母表不含 `:`。
+ * 单一事实源位于 `src/data/security-baselines.js` 的 `INLINE_URI_SCHEMES`
+ * （与多租户 profile 加载器共用，避免两份清单漂移）；这里仅做集合封装。
  */
-const INLINE_URI_SCHEMES = new Set([
-  'vless', 'vmess', 'trojan', 'ss', 'hysteria2', 'hy2',
-  'tuic', 'socks', 'socks5', 'http', 'https'
-]);
+const INLINE_URI_SCHEME_SET = new Set(INLINE_URI_SCHEME_LIST);
 
 /** 图标类字段：客户端会直接请求这些 URL，属于「客户端侧访问」能力 */
 const ICON_REPO_KEYS = ['iconRepoOrz', 'iconRepoKoolson', 'iconRepoLige47'];
@@ -145,7 +139,7 @@ function hardenRemoteConfig(rawConfig) {
   const illegalUri = subs.find(s => {
     if (!s || typeof s !== 'object' || !s.uri) return false;
     const match = /^([a-z][a-z0-9+.-]*):/i.exec(String(s.uri).trim());
-    return Boolean(match) && !INLINE_URI_SCHEMES.has(match[1].toLowerCase());
+    return Boolean(match) && !INLINE_URI_SCHEME_SET.has(match[1].toLowerCase());
   });
   if (illegalUri) {
     return {
@@ -203,5 +197,6 @@ function hardenRemoteConfig(rawConfig) {
 
 module.exports = {
   REMOTE_CONFIG_FORBIDDEN_KEYS,
+  INLINE_URI_SCHEMES,
   hardenRemoteConfig
 };

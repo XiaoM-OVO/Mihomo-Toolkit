@@ -154,7 +154,7 @@ class ResidentResilienceContext extends ResilienceContext {
   saveSnapshot(subKey, content, subInfo, staleMaxAgeMs) {
     if (!subKey) return;
     this.staleCache.set(subKey, { content, subInfo, timestamp: Date.now() });
-    pruneSubStaleCache(staleMaxAgeMs);
+    pruneSubStaleCache(staleMaxAgeMs, this.staleCache);
   }
 
   deleteStaleSnapshot(subKey, initialStale) {
@@ -172,20 +172,20 @@ class ResidentResilienceContext extends ResilienceContext {
     if (options.forceRefresh && !options.isRevalidating) {
       return false;
     }
-    return isSubInFetchBackoff(subKey);
+    return isSubInFetchBackoff(subKey, this.failureBackoff);
   }
 
   recordFailure(subKey, error, isTerminal = false) {
     if (!subKey || error?.isBackoff) return null;
-    return recordSubFetchFailure(subKey, error, isTerminal);
+    return recordSubFetchFailure(subKey, error, isTerminal, this.failureBackoff);
   }
 
   clearFailure(subKey) {
-    if (subKey) clearSubFetchFailure(subKey);
+    if (subKey) clearSubFetchFailure(subKey, this.failureBackoff);
   }
 
   getBackoffState(subKey) {
-    return subKey ? getSubFetchBackoff(subKey) : null;
+    return subKey ? getSubFetchBackoff(subKey, this.failureBackoff) : null;
   }
 
   formatBackoffDetail(options = {}) {

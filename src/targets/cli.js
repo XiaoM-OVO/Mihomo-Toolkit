@@ -17,14 +17,18 @@ const { isTrustedSynthetic } = require('../core/node-trust');
 const { createStatelessResilienceContext } = require('../pipeline/resilience');
 const { buildAuditReport } = require('../pipeline/report');
 const { runListCommand } = require('./list');
+const { runUserCommand } = require('./user');
 const { buildExplainPayload, renderExplainReport } = require('./explain');
 const pkg = require('../../package.json');
 
 function run(argv = process.argv) {
-  const { options, listRequest } = parseCliArguments(argv);
+  const { options, listRequest, userRequest } = parseCliArguments(argv);
 
   if (listRequest) {
     return runListCommand(listRequest);
+  }
+  if (userRequest) {
+    return runUserCommand(userRequest);
   }
 
   const { dryRun, explain, explainJson } = resolveDiagnosticFlags(options);
@@ -86,13 +90,59 @@ function parseCliArguments(argv) {
       };
     });
 
+  // 多租户账号管理命令：维护 PROFILES_DIR/registry.yaml（token 明文仅创建/轮换时打印一次）
+  let userRequest = null;
+  const userCmd = program
+    .command('user')
+    .description('多租户账号管理：维护 registry.yaml（list | add | rotate | revoke | disable | enable）');
+
+  userCmd
+    .command('list')
+    .description('列出已登记 profile（不输出 token 明文与完整哈希）')
+    .option('--profiles-dir <dir>', '账号数据目录（默认 PROFILES_DIR 或 ./data）')
+    .option('--json', '以 JSON 输出，便于脚本消费')
+    .action((userOptions) => {
+      userRequest = {
+        action: 'list',
+        options: { ...userOptions, json: userOptions.json === true || program.opts().json === true }
+      };
+    });
+
+  userCmd
+    .command('add <id>')
+    .description('新增 profile 并生成一次性 token（明文只打印一次）')
+    .option('--role <role>', '角色：admin 或 user（默认 user）')
+    .option('--name <name>', '显示名称（默认与 id 相同）')
+    .option('--from-config <path>', '从现有 config.yaml 抽取用户层字段生成 profile 配置')
+    .option('--max-concurrent <n>', '该 profile 最大并发构建数（默认 2）')
+    .option('--max-subscriptions <n>', '该 profile 最大订阅数（默认 20）')
+    .option('--profiles-dir <dir>', '账号数据目录（默认 PROFILES_DIR 或 ./data）')
+    .action((id, userOptions) => {
+      userRequest = { action: 'add', id, options: userOptions };
+    });
+
+  [
+    ['rotate', '轮换 profile token（旧 token 立即失效，新 token 只打印一次）'],
+    ['revoke', '吊销 profile token（保留账号，可稍后 rotate 恢复）'],
+    ['disable', '停用 profile（保留配置与 token 哈希）'],
+    ['enable', '启用 profile']
+  ].forEach(([action, description]) => {
+    userCmd
+      .command(`${action} <id>`)
+      .description(description)
+      .option('--profiles-dir <dir>', '账号数据目录（默认 PROFILES_DIR 或 ./data）')
+      .action((id, userOptions) => {
+        userRequest = { action, id, options: userOptions };
+      });
+  });
+
   // 根命令保留「只有选项、不指定子命令」的原有用法：没有根 action 时，
   // commander 一旦发现存在子命令就会对这类调用直接打印帮助并退出。
   program.action(() => {});
 
   program.parse(argv);
 
-  return { options: program.opts(), listRequest };
+  return { options: program.opts(), listRequest, userRequest };
 }
 
 /**
