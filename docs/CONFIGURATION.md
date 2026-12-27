@@ -698,6 +698,8 @@ routing:
 
 专项服务（加密货币 / PayPal / WebRTC / QUIC / Telegram）不再有独立开关：要就在表里写 `{ service: 'crypto' }`、`{ preset: 'quic' }` 之类，不要就删掉。
 
+BT 与下载分流同样由 `routing` 的 preset 承载：`{ preset: 'bt' }` 负责 BT 客户端进程与追踪器（默认直连），`{ preset: 'download' }` 负责下载软件进程与下载规则集（默认走「下载策略」），两段都支持 `to` 整段改道；`{ preset: 'process' }` 只用于补充自定义进程名单（出厂为空，默认直连，同样支持 `to`）。**QUIC 拦截**由 `{ preset: 'quic' }` 控制。
+
 ---
 
 ### 6. 网络测速与规则集
@@ -736,12 +738,10 @@ routing:
 | 参数名 | 类型 | 默认值 | 信任 | 归属 | 合并 | 功能说明与设计意图 |
 | :--- | :--- | :--- | :---: | :---: | :---: | :--- |
 | `enableTrafficAudit` | `boolean`| `true` | `any` | `profile` | `override` | **流量审计防漏**：强制非标端口（非 53/80/443 等常用服务端口）直连，防恶意吸血流量。 |
-
-> **BT / 下载分流**：`{ preset: 'bt' }` 负责 BT 客户端进程与追踪器（默认直连），`{ preset: 'download' }` 负责下载软件进程与下载规则集（默认走「下载策略」），两段都支持 `to` 整段改道；`{ preset: 'process' }` 只用于补充自定义进程名单（出厂为空，默认直连，同样支持 `to`）。**QUIC 拦截**由 `{ preset: 'quic' }` 控制。
-| `overwriteTun` | `boolean` | `true` | `any` | `override` | 注入高性能 TUN 虚拟网卡配置（包括 gvisor 协议栈、mtu 优化与自动路由）。 |
-| `overwriteDns` | `boolean` | `true` | `any` | `override` | 覆写内核 DNS 总开关（启用权威防污染 Fake-IP 分流解析体系）。 |
-| `overwriteSniffer` | `boolean` | `true` | `any` | `override` | 注入精确域名嗅探器配置（嗅探 TLS SNI 与 HTTP Host，提高路由准确度）。 |
-| `enableCoreOptimize`| `boolean` | `true` | `any` | `override` | 启用内核层全面性能调优（TCP 并发竞速、客户端指纹伪装、连接保持等）。 |
+| `overwriteTun` | `boolean` | `true` | `any` | `profile` | `override` | 注入高性能 TUN 虚拟网卡配置（包括 gvisor 协议栈、mtu 优化与自动路由）。 |
+| `overwriteDns` | `boolean` | `true` | `any` | `profile` | `override` | 覆写内核 DNS 总开关（启用权威防污染 Fake-IP 分流解析体系）。 |
+| `overwriteSniffer` | `boolean` | `true` | `any` | `profile` | `override` | 注入精确域名嗅探器配置（嗅探 TLS SNI 与 HTTP Host，提高路由准确度）。 |
+| `enableCoreOptimize`| `boolean` | `true` | `any` | `profile` | `override` | 启用内核层全面性能调优（TCP 并发竞速、客户端指纹伪装、连接保持等）。 |
 
 ---
 
@@ -860,7 +860,7 @@ subscriptions:
 
 | 参数名 | 类型 | 默认值 | 信任 | 归属 | 合并 | 功能说明与设计意图 |
 | :--- | :--- | :--- | :---: | :---: | :---: | :--- |
-| `security` | `object` | 内部默认 | `local` | `server` | `override` | **服务运行资源配额**：定义单次允许的最大节点数、最大订阅包大小等防 DoS 阈值。 |
+| `security` | `object` | 内部默认 | `local` | `server` | `override` | **服务运行资源配额**：定义单次允许的节点数、订阅包大小等防 DoS 阈值，子字段见下表。 |
 | `allowedHosts` | `string \| string[]` | `[]` | `local` | `server` | `override` | **请求 Host 白名单**（仅常驻服务模式生效）：条目支持精确 FQDN 与 `*.` / `+.` 后缀通配（含裸域与任意级子域）。命中规则的 Host 才参与 `subDomain` 直连规则推导；未配置且监听非回环地址时，未鉴权请求的 Host 一律被忽略（fail-closed），已通过 `authToken` 鉴权的请求仍按 Host 自动嗅探。同一 Host 集合在合并前统一排序，保证缓存键收敛，防止任意 Host 制造缓存条目与重复构建（缓存投毒 / 放大攻击）。 |
 | `trustedProxies` | `string \| string[]` | `[]` | `local` | `server` | `override` | **受信反向代理地址**：支持精确 IP 与 CIDR（如 `10.0.0.0/8`）。仅当请求的直连 socket 地址命中该清单时才采信 `X-Forwarded-For` / `X-Real-IP`，并按「从右向左跳过受信代理」取首个不可信地址作为真实客户端；未配置时来源 IP 只取直连地址，任何转发头一律忽略，避免日志与限流被伪造。 |
 | `hosts` | `object` | `{}` | `local` | `server` | `override` | 静态自定义 hosts 映射表（受保护的核心域名默认被拒绝修改）。 |
@@ -869,6 +869,16 @@ subscriptions:
 | `allowInternalHosts`| `boolean` | `false` | `local` | `server` | `override` | 是否允许 hosts 解析指向局域网/保留私网地址（防内网探测 SSRF）。 |
 | `fakeIpFilter` | `string[]` | `[]` | `local` | `profile` | `override` | 追加至内核 `fake-ip-filter` 的自定义放行域名列表。 |
 | `fakeIpFilterNodes`| `string` | `'smart'` | `local` | `profile` | `override` | 节点防环注入模式：`smart` (智能主域泛化) \| `exact` (逐项保留) \| `off` (关闭)。 |
+
+`security` 的子字段（均可选，缺省取内置安全默认值；属于本机可信字段，远程 `?config=` 不可写）：
+
+| 子字段 | 类型 | 默认值 | 作用 |
+| :--- | :--- | :--- | :--- |
+| `maxSubscriptionUrls` | `number` | `20` | 单次请求允许的订阅源数量上限；多租户下与 profile 的 `limits.maxSubscriptions` 取较小值 |
+| `maxRemoteConfigBytes` | `number` | `1048576` | `?config=` 远程配置文件字节上限（1 MB） |
+| `maxSubscriptionBytes` | `number` | `8388608` | 单个订阅响应体字节上限（8 MB，超限流式截断，防内存耗尽） |
+| `maxTotalNodes` | `number` | `5000` | 单次构建允许的节点总数上限 |
+| `perSubscriptionMaxNodes` | `number` | `3000` | 单个订阅返回的节点数上限 |
 
 ---
 

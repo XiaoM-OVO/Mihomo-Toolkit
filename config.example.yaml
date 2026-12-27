@@ -385,7 +385,6 @@ testTolerance: 50                  # url-test 切换延迟容忍度（ms，防�
 
 # ───── ⑮ 服务端部署与安全（常驻 server 模式生效，CLI 不受限）────────────
 # ⚠️ 监听地址不在本文件配置：由环境变量 HOST 或 startServer({ host }) 控制
-#    （历史字段 serverHost 从未被读取，已废弃）
 # 安全姿态（默认值即安全）：
 #   • 默认只监听 127.0.0.1；监听非回环地址时必须配 authToken，否则 ?url= / ?config= 被拒绝
 #   • ?config= 远程配置视为不可信输入：只允许 http(s) 订阅源，DNS 控制面/本机资源字段被剥夺
