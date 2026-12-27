@@ -63,10 +63,17 @@ describe('【Server】构建缓存键生成与防脏读 (cache-key)', () => {
     const k2 = buildProfileCacheKey(shuffled, { mode: 'config' });
 
     assert.equal(k1, k2, '键序不同但语义相同的配置必须得到同一缓存键');
-    assert.match(k1, /^profile:v\d+:[0-9a-f]{64}$/);
+    assert.match(k1, /^profile:v\d+:(legacy|p:[^:]+):[0-9a-f]{64}$/);
 
     assert.ok(!k1.includes('SUPER-SECRET-TOKEN'), '缓存键不得包含订阅 Token 明文');
     assert.ok(!k1.includes('sub.example.com'), '缓存键不得包含订阅地址明文');
+
+    // 多租户：profileId 参与缓存键命名空间，不同 profile 相同配置不得串缓存
+    const p1 = buildProfileCacheKey(ordered, { mode: 'config', profileId: 'alice' });
+    const p2 = buildProfileCacheKey(ordered, { mode: 'config', profileId: 'bob' });
+    assert.notEqual(p1, p2, '不同 profileId 必须得到不同缓存键');
+    assert.match(p1, /^profile:v\d+:p:alice:[0-9a-f]{64}$/);
+    assert.equal(p1, buildProfileCacheKey(shuffled, { mode: 'config', profileId: 'alice' }), '同 profile 同配置键稳定');
   });
 
   it('buildProfileCacheKey - 交付形态区分 (nodes / config)', () => {
