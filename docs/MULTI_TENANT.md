@@ -261,7 +261,7 @@ ctx = {
 
 验收：单测覆盖三态语义（含 `null`/空数组）、未知/未纳管字段、server 字段、坏 YAML、超配额、URL 字面量；patch 后未纳管字段 YAML 语义不变且既有注释保留。
 
-#### P2-2 `/manage` 外壳与会话鉴权（新文件 `src/targets/manage.js`）
+#### P2-2 `/manage` 外壳与会话鉴权（`src/targets/manage/`，入口 `index.js`）
 
 - [x] 仅在 `registry` 存在时挂载；未配置时该路径 404，与现状完全一致。
 - [x] `POST /manage/api/login`：token 换会话，下发 HttpOnly + SameSite=Strict Cookie 与 CSRF token；`Secure`（及 `__Host-` 前缀）由显式配置或可信反代信息决定，不盲信客户端可伪造的 `X-Forwarded-Proto`；本地 http 调试留开关。
@@ -306,7 +306,7 @@ ctx = {
 #### P2-6 整合、文档与上线（一期）
 
 - [x] 测试：会话 / CSRF / Origin / 越权 / 坏配置 422 / 并发写 409 / 审计落盘与轮转 / 保存后热生效 / 打码不回写 / reveal 仅本人 / 未纳管字段与注释保留。
-- [x] 文档：`service.md` 补 `/manage` 接口、`cli.md` 说明与 CLI 的等价关系、`ARCHITECTURE.md` 文件树与 README 计数同步（新增 `src/targets/manage.js` 等）；`security.md` 补 reveal 与会话策略。
+- [x] 文档：`service.md` 补 `/manage` 接口、`cli.md` 说明与 CLI 的等价关系、`ARCHITECTURE.md` 文件树与 README 计数同步（新增 `src/targets/manage/` 等）；`security.md` 补 reveal 与会话策略。
 - [x] 门禁：`verify:docs` / `verify:arch` / 全量测试串行通过。
 - [x] 上线：`docker-compose.yml` 补 `/app/data` 持久化卷并说明 `PROFILES_DIR`；未配置 registry 的部署行为不变。
 
@@ -348,6 +348,6 @@ ctx = {
 
 ## 10. 落地提示（仓库门禁）
 
-- 新增源文件（例如 `src/targets/manage.js` / `src/targets/user.js`）必须同步更新 [ARCHITECTURE.md](ARCHITECTURE.md) 文件树与 README 源文件数量，否则 `verify:docs` 失败；新增跨层依赖需过 `verify:arch` 分层方向检查。
+- 新增源文件（例如 `src/targets/manage/` 下的子模块 / `src/targets/user.js`）必须同步更新 [ARCHITECTURE.md](ARCHITECTURE.md) 文件树与 README 源文件数量，否则 `verify:docs` 失败；新增跨层依赖需过 `verify:arch` 分层方向检查。
 - 控制面/安全相关改动必须有对应安全测试（参考 `test/security/`、`test/server/`、`test/targets/`）。
 - 契约变更同步 [service.md](service.md)、[security.md](security.md)、[CONFIGURATION.md](CONFIGURATION.md)；变更记录写入 CHANGELOG。

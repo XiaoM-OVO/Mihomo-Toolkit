@@ -30,7 +30,7 @@ Mihomo-Toolkit 是一个面向 Mihomo (Clash.Meta) 的代理节点清洗、重�
 │ 1. Targets (宿主入口层)                                │
 │    • CLI (src/targets/cli.js)                          │
 │    • HTTP Server (src/targets/server.js)               │
-│    • /manage 自助管理面 (src/targets/manage.js)        │
+│    • /manage 自助管理面 (src/targets/manage/)          │
 └───────────────────────────┬────────────────────────────┘
                             │ 驱动调用
 ┌───────────────────────────▼────────────────────────────┐
@@ -107,7 +107,15 @@ src/
 │   ├── list.js                   # `list` 子命令：只读反射可引用组 / 预设 / 宏 / 池 / 服务
 │   ├── explain.js                # `--explain` 激活摘要渲染（人类可读 + JSON 契约）
 │   ├── user.js                   # 多租户账号管理子命令：registry / token 生命周期、profile 配置生成与审计
-│   ├── manage.js                 # `/manage` 自助管理面：会话/CSRF、字段 patch 保存、预览、健康、审计与备份
+│   ├── manage/                   # `/manage` 自助管理面（按职责拆分，统一入口 index.js）
+│   │   ├── index.js              # `/manage` 请求入口、静态资源与路由分发
+│   │   ├── constants.js          # 会话/限速/请求体上限与 CSP 常量
+│   │   ├── http.js               # HTTP 响应、Cookie、请求体与客户端地址工具
+│   │   ├── runtime.js            # 会话状态、同源/CSRF、限速与审计运行时
+│   │   ├── auth.js               # 登录、登出与会话签发
+│   │   ├── profile-view.js       # profile 读取视图、打码、字段投影与缓存摘要
+│   │   ├── profile-api.js        # profile 读取/保存/预览/健康接口与并发临界区
+│   │   └── routing-help.js       # routing DSL 编辑器只读速查数据
 │   ├── manage-static/            # `/manage` 静态前端（零构建、无内联脚本/样式）
 │   │   ├── index.html            # 登录页与基础设置 / 高级清洗 / 运行状态三页签外壳
 │   │   ├── app.js                # 原生 DOM 表单逻辑：订阅清单、routing DSL 编辑与速查、清洗开关、dirty patch 与预览
@@ -199,7 +207,12 @@ src/
 │   ├── include.js                # 配置片段挂载 include (主文件优先/环路防护)
 │   ├── mounts.js                 # 外挂文件载入与存在性校验
 │   ├── ua-variant.js             # 客户端 UA 变体解析 (匹配表归一化/移动端识别纯函数)
-│   └── profiles.js               # 多租户 registry 原子存取、token 哈希与 profile 配置 scope 校验 (fail-closed)
+│   └── profiles/                 # 多租户账号登记与 profile 配置（按职责拆分，统一门面导出）
+│       ├── index.js              # 兼容门面：汇总导出原 profiles 公共 API
+│       ├── contract.js           # 表单契约、字段白名单与错误模型
+│       ├── patch.js              # 字段级 patch、routing YAML 与 YAML Document 局部写回
+│       ├── registry.js           # registry 原子存取、token 哈希、profile 路径与 scope 校验 (fail-closed)
+│       └── audit.js              # `/manage` 审计日志（JSONL、权限 600、大小上限与轮转）
 │
 ├── 7. data/                      # 📦 Layer 7: 只读运行基础层 (静态基线与字典)
 │   ├── index.js                  # 基础层统一导出
