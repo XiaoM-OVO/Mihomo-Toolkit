@@ -62,9 +62,23 @@
 
         <section class="card" aria-labelledby="routing-title">
           <div class="section-head">
-            <h2 id="routing-title">分流策略</h2>
+            <h2 id="routing-title">分流策略（routing DSL）</h2>
+            <span class="dirty-badge hidden" data-dirty-key="routing">已修改</span>
           </div>
-          <p class="muted">分流规则只按 <code>routing</code> DSL 生效（表里出现即生效、没写就没有），本页不提供开关式预设，避免与单服务、自定义规则、方向限定条目产生语义冲突。请直接编辑本人的 profile 配置文件（保存后自动热重载）；完整分流表的图形化编辑留到 Phase 3。</p>
+          <p class="muted">直接编辑 <code>routing</code> 数组：数组顺序即优先级，表里出现即生效、没写就没有。不需要写顶层 <code>routing:</code>；保存前先点「校验预览」检查语法与目标是否存在。</p>
+          <div class="field">
+            <label class="field-label" for="routing-yaml">routing 数组（YAML 格式）</label>
+            <textarea id="routing-yaml" class="code-input" rows="12" spellcheck="false" autocomplete="off" placeholder="- preset: ai&#10;- service: netflix&#10;- preset: final"></textarea>
+            <span id="routing-hint" class="hint"></span>
+          </div>
+          <div class="inline-actions">
+            <button id="routing-default" class="btn btn-small" type="button">填入默认分流表</button>
+            <button id="routing-reset" class="btn btn-small" type="button">恢复默认（删除 routing）</button>
+          </div>
+          <details id="routing-help" class="help-panel" open>
+            <summary>怎么写？查看可用预设、服务与示例（点击条目可追加到文本框）</summary>
+            <div id="routing-help-content" class="stack"></div>
+          </details>
         </section>
       </div>
 

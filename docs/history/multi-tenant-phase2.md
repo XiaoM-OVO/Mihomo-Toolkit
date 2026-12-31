@@ -51,4 +51,8 @@
 
 ## 未实施（后续阶段）
 
-- Phase 3（可选）：整份用户层 YAML 编辑与 diff 视图、草稿产物/激活摘要预览、`groups`/完整 `routing`/`pools`/`exemptGroups`/进程名单图形化编辑器、版本历史/回滚 UI、按 profile 的运维告警/指标。
+- Phase 3（可选）：整份用户层 YAML 编辑与 diff 视图、草稿产物/激活摘要预览、`groups`/`pools`/`exemptGroups`/进程名单图形化编辑器、版本历史/回滚 UI、按 profile 的运维告警/指标。
+
+## 后续更新（Phase 3 部分）
+
+- `/manage` 已补充 `routing` YAML 数组文本编辑器（`routing-yaml`）及服务/字段/目标/示例速查面板：不写顶层 `routing:`，保存/预览复用同一校验管线并按 `routing[i]` / `routing[i].field` 定位错误；YAML Document 局部替换保留条目内注释与未纳管字段，空值/null 删除键回退默认分流表。`routingPresets` 合成字段仍按未知字段 400 拒绝。`groups`、`pools`/`exemptGroups`、进程名单及整份 raw YAML 编辑仍留待后续。

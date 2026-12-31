@@ -12,6 +12,8 @@ const path = require('path');
 const http = require('http');
 const yaml = require('yaml');
 const { startServer } = require('../../src/targets/server');
+const { buildRoutingHelp } = require('../../src/targets/manage')._internal;
+const { validateProfileDraft } = require('../../src/pipeline/config-schema');
 const {
   generateToken,
   hashToken,
@@ -237,6 +239,8 @@ describe('【Server】Phase 2 /manage 自助管理面', () => {
       assert.match(csp, /object-src 'none'/);
       assert.doesNotMatch(csp, /unsafe-inline/);
       assert.match(page.body, /\/manage\/static\/app\.js/);
+      assert.match(page.body, /id="routing-yaml"/);
+      assert.match(page.body, /id="routing-help-content"/);
       assert.doesNotMatch(page.body, /<script(?![^>]*\bsrc=)[^>]*>/i);
       assert.doesNotMatch(page.body, /\sstyle=/i);
       assert.doesNotMatch(page.body, /<style/i);
@@ -532,14 +536,34 @@ describe('【Server】Phase 2 /manage 自助管理面', () => {
       assert.equal(masked.json.redactPlaceholder, PROFILE_REDACT_PLACEHOLDER);
       assert.ok(Array.isArray(masked.json.fields));
       const fieldKeys = masked.json.fields.map(item => item.key);
-      for (const key of ['subscriptions', 'enableDedupe', 'enableNodeSort', 'removeInfoNodes', 'enableNodeRename', 'renameTemplate', 'strictRegionMatch']) {
+      for (const key of ['subscriptions', 'enableDedupe', 'enableNodeSort', 'removeInfoNodes', 'enableNodeRename', 'renameTemplate', 'strictRegionMatch', 'routing']) {
         assert.ok(fieldKeys.includes(key), `缺少纳管字段 ${key}`);
       }
-      // 分流开关因与 routing DSL 语义冲突已移除：不再暴露预设/状态元数据或纳管值
+      // 分流开关因与 routing DSL 语义冲突已移除：不再暴露预设/状态元数据或合成字段
       assert.equal(fieldKeys.includes('routingPresets'), false);
       assert.equal(masked.json.presets, undefined);
       assert.equal(masked.json.presetStatus, undefined);
       assert.equal(masked.json.managed.routingPresets, undefined);
+      const routingField = masked.json.fields.find(item => item.key === 'routing');
+      assert.equal(routingField.kind, 'routing-yaml');
+      assert.equal(routingField.phase, 3);
+      assert.equal(routingField.resettable, true);
+      assert.equal(typeof masked.json.managed.routing, 'string');
+      assert.match(masked.json.managed.routing, /preset: ai/);
+      assert.match(masked.json.managed.routing, /direction: split/);
+      assert.ok(masked.json.routingHelp && typeof masked.json.routingHelp === 'object');
+      assert.ok(masked.json.routingHelp.presets.some(item => item.key === 'ai'));
+      assert.ok(masked.json.routingHelp.serviceGroups.some(group => (
+        Array.isArray(group.services) && group.services.some(item => item.key === 'netflix')
+      )));
+      assert.ok(masked.json.routingHelp.builtinTargets.includes('DIRECT'));
+      assert.ok(masked.json.routingHelp.pools.includes('@pool:低倍率节点'));
+      assert.ok(masked.json.routingHelp.pools.includes('@pool:保留池'));
+      assert.equal(masked.json.routingHelp.pools.includes('@pool:家宽优选'), false);
+      assert.ok(Array.isArray(masked.json.routingHelp.entryFields) && masked.json.routingHelp.entryFields.length >= 6);
+      assert.match(masked.json.routingHelp.defaultYaml, /- preset: final/);
+      assert.ok(Array.isArray(masked.json.routingHelp.examples) && masked.json.routingHelp.examples.length > 0);
+      assert.ok(Array.isArray(masked.json.routingHelp.notes) && masked.json.routingHelp.notes.length > 0);
       assert.equal(masked.json.fields.find(item => item.key === 'subscriptions').redact[0], 'url');
       assert.equal(masked.json.managed.subscriptions[0].url, PROFILE_REDACT_PLACEHOLDER);
       assert.equal(masked.json.managed.subscriptions[1].url, PROFILE_REDACT_PLACEHOLDER);
@@ -661,7 +685,7 @@ describe('【Server】Phase 2 /manage 自助管理面', () => {
       assert.equal(updated.strictRegionMatch, true);
       assert.equal(updated.groups[0].name, '自定义组');
       assert.equal(updated.pools[0].name, '保留池');
-      // 未纳管 routing（含 preset / direction 等 DSL 条目）必须原样保留
+      // 本次未提交 routing 时，纳管 routing（含 preset / direction 等 DSL 条目）也必须原样保留
       assert.deepEqual(updated.routing, originalRouting);
       // 归一化默认值不灌入文件
       assert.equal(updated.cacheTtl, undefined);
@@ -962,6 +986,143 @@ describe('【Server】Phase 2 /manage 自助管理面', () => {
       assert.deepEqual(resetConfig.pools, yaml.parse(originalRaw).pools);
     } finally {
       await app.close();
+    }
+  });
+
+  it('三期 routing DSL 文本编辑：YAML 校验、注释与未纳管字段保留、预览、重置默认', async () => {
+    const token = generateToken();
+    const env = setupManageEnv({
+      profiles: [{ id: 'alice', name: 'Alice', token, raw: ALICE_YAML }]
+    });
+    const app = await startTestServer({ configPath: env.rootConfigPath, profilesDir: env.profilesDir });
+    const configPath = getProfileConfigPath(env.profilesDir, 'alice');
+    const originalRaw = fs.readFileSync(configPath, 'utf8');
+    try {
+      const session = await login(app.port, token);
+      const cookie = session.cookie;
+      const origin = `http://127.0.0.1:${app.port}`;
+      const baseHeaders = {
+        Cookie: cookie,
+        Origin: origin,
+        'X-CSRF-Token': session.csrf
+      };
+      const initial = await request(app.port, 'GET', '/manage/api/profile', {
+        headers: { Cookie: cookie }
+      });
+      assert.equal(initial.status, 200, initial.body);
+      assert.match(initial.json.managed.routing, /- preset: ai/);
+      const etag0 = initial.headers.etag;
+
+      const badYaml = await request(app.port, 'PUT', '/manage/api/profile', {
+        body: { routing: '- preset: [unclosed' },
+        headers: { ...baseHeaders, 'If-Match': etag0 }
+      });
+      assert.equal(badYaml.status, 422);
+      assert.equal(badYaml.json.errors[0].code, 'invalid-yaml');
+      assert.equal(badYaml.json.errors[0].path, 'routing');
+
+      const nonArray = await request(app.port, 'PUT', '/manage/api/profile', {
+        body: { routing: 'preset: ai' },
+        headers: { ...baseHeaders, 'If-Match': etag0 }
+      });
+      assert.equal(nonArray.status, 422);
+      assert.equal(nonArray.json.errors[0].code, 'invalid-type');
+      assert.equal(nonArray.json.errors[0].path, 'routing');
+
+      const badService = await request(app.port, 'POST', '/manage/api/profile/preview', {
+        body: { routing: '- service: nope\n- preset: final\n' },
+        headers: baseHeaders
+      });
+      assert.equal(badService.status, 422, badService.body);
+      assert.equal(badService.json.errors[0].path, 'routing[0].service');
+      assert.equal(fs.readFileSync(configPath, 'utf8'), originalRaw, '校验失败不得落盘');
+
+      const nextRouting = '# 分流注释：保留我\n- service: netflix\n  to: chatgpt\n- preset: final\n';
+      const save = await request(app.port, 'PUT', '/manage/api/profile', {
+        body: { routing: nextRouting },
+        headers: { ...baseHeaders, 'If-Match': etag0 }
+      });
+      assert.equal(save.status, 200, save.body);
+      assert.equal(save.json.changed, true);
+      assert.deepEqual(save.json.fields, ['routing']);
+      const savedRaw = fs.readFileSync(configPath, 'utf8');
+      assert.match(savedRaw, /# 用户配置注释：请保留我/);
+      assert.match(savedRaw, /# 分流注释：保留我/);
+      assert.match(savedRaw, /# 自定义组注释：未纳管字段注释保留/);
+      assert.doesNotMatch(savedRaw, /disabled: true\n  - preset: streaming/);
+      const savedConfig = yaml.parse(savedRaw);
+      assert.deepEqual(savedConfig.routing, [{ service: 'netflix', to: 'chatgpt' }, { preset: 'final' }]);
+      assert.deepEqual(savedConfig.groups, yaml.parse(originalRaw).groups);
+      assert.deepEqual(savedConfig.pools, yaml.parse(originalRaw).pools);
+      assert.deepEqual(savedConfig.subscriptions, yaml.parse(originalRaw).subscriptions);
+      assert.ok(!fs.readFileSync(getAuditLogPath(env.profilesDir), 'utf8').includes('service: netflix'));
+
+      // 其他字段保存不覆盖已编辑的 routing
+      const otherSave = await request(app.port, 'PUT', '/manage/api/profile', {
+        body: { enableDedupe: true },
+        headers: { ...baseHeaders, 'If-Match': save.headers.etag }
+      });
+      assert.equal(otherSave.status, 200, otherSave.body);
+      assert.deepEqual(yaml.parse(fs.readFileSync(configPath, 'utf8')).routing, [
+        { service: 'netflix', to: 'chatgpt' },
+        { preset: 'final' }
+      ]);
+
+      // null 删除 routing 键回退默认分流表
+      const reset = await request(app.port, 'PUT', '/manage/api/profile', {
+        body: { routing: null },
+        headers: { ...baseHeaders, 'If-Match': otherSave.headers.etag }
+      });
+      assert.equal(reset.status, 200, reset.body);
+      assert.equal(reset.json.changed, true);
+      const resetRaw = fs.readFileSync(configPath, 'utf8');
+      const resetConfig = yaml.parse(resetRaw);
+      assert.equal(Object.prototype.hasOwnProperty.call(resetConfig, 'routing'), false);
+      assert.match(resetRaw, /# 用户配置注释：请保留我/);
+      assert.deepEqual(resetConfig.groups, yaml.parse(originalRaw).groups);
+      const afterReset = await request(app.port, 'GET', '/manage/api/profile', { headers: { Cookie: cookie } });
+      assert.equal(afterReset.json.managed.routing, null);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('routingHelp：预设/字段/服务来自目录，包含自定义服务，池与示例均可通过真实校验', () => {
+    const config = {
+      customServices: {
+        ai: {
+          myai: { name: '我的 AI', providerPath: 'geosite/myai' }
+        }
+      },
+      pools: [{ name: '专线池', match: { pattern: '专线' } }]
+    };
+    const help = buildRoutingHelp(config);
+    assert.ok(help.presets.some(item => item.key === 'ai' && item.label));
+    assert.deepEqual(help.entryFields.map(item => item.key), [
+      'preset', 'service', 'rule', 'to', 'direction', 'disabled'
+    ]);
+    const aiGroup = help.serviceGroups.find(group => group.key === 'ai');
+    assert.ok(aiGroup.services.some(item => item.key === 'myai' && item.name === '我的 AI'));
+    const gameGroup = help.serviceGroups.find(group => group.key === 'game');
+    assert.equal(gameGroup.services.some(item => item.key === 'steam-cn'), false, 'providerOnly 伴随条目不应作为服务键展示');
+    assert.ok(help.pools.includes('@pool:低倍率节点'));
+    assert.ok(help.pools.includes('@pool:专线池'));
+    assert.equal(help.pools.includes('@pool:家宽优选'), false);
+    assert.ok(buildRoutingHelp({ ...config, enableIsolation: true }).pools.includes('@pool:家宽优选'));
+
+    const assertDraftValid = (routingYaml, label) => {
+      const routing = yaml.parse(`${routingYaml}\n- preset: final\n`);
+      assert.doesNotThrow(
+        () => validateProfileDraft({ ...config, routing }),
+        `routingHelp 示例应可通过校验：${label}`
+      );
+    };
+    for (const example of help.examples) assertDraftValid(example.yaml, example.title);
+    for (const preset of help.presets) assertDraftValid(`- preset: ${preset.key}`, `preset:${preset.key}`);
+    for (const group of help.serviceGroups) {
+      for (const service of group.services) {
+        assertDraftValid(`- service: ${service.key}`, `service:${service.key}`);
+      }
     }
   });
 

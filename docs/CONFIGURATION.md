@@ -671,6 +671,9 @@ uaVariantPatterns:
 routing:
   - preset: subscription
   - service: ad-block
+  # 如需只保留单个服务，可删掉预设改用 service，例如：
+  # - service: netflix
+  #   to: '@pool:低倍率节点'   # 改到节点池（@pool 开头需加引号）
   - preset: ai
   - preset: streaming
   - service: netflix        # 只留 Netflix
@@ -685,6 +688,8 @@ routing:
 ```
 
 > 从旧版开关（`enableAI` / `enableStreaming` / `aiServices` …）迁移：对照表见 [M3.B 规格归档](history/m3-spec.md) 的 10.7 节。旧字段已从 schema 删除，配置里再写会在解析期直接报「已删除字段」并指出新写法。
+>
+> 多租户模式下，`/manage` 的「分流策略（routing DSL）」提供等价的 YAML 数组文本编辑器：只写数组本身（不含顶层 `routing:`），保存前/保存时复用本节的 fail-closed 校验（错误定位到 `routing[i]` / `routing[i].field`），并保留条目内注释；留空/恢复默认会删除 `routing` 键回退出厂默认表。编辑器旁提供可用预设、分类服务（含自定义服务）、目标与写法速查，`@pool:` 目标在 YAML 中需加引号（如 `to: '@pool:低倍率节点'`）。
 
 ---
 

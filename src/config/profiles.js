@@ -51,7 +51,8 @@ const PROFILE_FORM_KINDS = new Set([
   'subscription-list',
   'boolean',
   'string',
-  'string[]'
+  'string[]',
+  'routing-yaml'
 ]);
 
 /**
@@ -60,9 +61,9 @@ const PROFILE_FORM_KINDS = new Set([
  * 字段说明/类型投影仍来自 field-registry；未列入本表的 `scope: profile` 字段一律拒绝写入。
  * `bound` 指向实际写入 config 文件的顶层字段。
  *
- * 注意：`routing` 不提供开关式表单控件。分流规则只认 DSL 表「表里出现即生效、没写就没有」，
- * 用布尔开关二次投影 `preset` / `service` / `rule` / `direction` / `to` 会与 DSL 语义冲突，
- * 完整分流表编辑留到 Phase 3（当前由用户直接编辑 profile 文件并热重载）。
+ * 注意：`routing`（Phase 3）以原始 YAML 数组文本编辑，不提供开关式表单控件：
+ * 分流规则只认 DSL 表「表里出现即生效、没写就没有」，任何布尔投影都会与
+ * `preset` / `service` / `rule` / `direction` / `to` 的语义冲突。
  */
 const PROFILE_FORM_FIELDS = Object.freeze({
   // 一期：订阅清单（分流 preset 开关因与 DSL 语义冲突已移除）
@@ -79,7 +80,9 @@ const PROFILE_FORM_FIELDS = Object.freeze({
   removeInfoNodes: Object.freeze({ kind: 'boolean', bound: 'removeInfoNodes', phase: 2, resettable: true }),
   enableNodeRename: Object.freeze({ kind: 'boolean', bound: 'enableNodeRename', phase: 2, resettable: true }),
   renameTemplate: Object.freeze({ kind: 'string', bound: 'renameTemplate', phase: 2, resettable: true }),
-  strictRegionMatch: Object.freeze({ kind: 'boolean', bound: 'strictRegionMatch', phase: 2, resettable: true })
+  strictRegionMatch: Object.freeze({ kind: 'boolean', bound: 'strictRegionMatch', phase: 2, resettable: true }),
+  // 三期：直接编辑 routing DSL（YAML 数组原文；null 删除键回退默认分流表）
+  routing: Object.freeze({ kind: 'routing-yaml', bound: 'routing', phase: 3, resettable: true })
 });
 
 // 元数据自检：字段必须绑定到 scope: profile 的真实字段
@@ -90,8 +93,8 @@ for (const [key, meta] of Object.entries(PROFILE_FORM_FIELDS)) {
   if (typeof meta.bound !== 'string' || !PROFILE_ALLOWED_KEY_SET.has(meta.bound)) {
     throw new Error(`[Profile] 表单字段 ${key} 绑定的 ${meta.bound} 不属于 scope: profile`);
   }
-  if (meta.phase !== 1 && meta.phase !== 2) {
-    throw new Error(`[Profile] 表单字段 ${key} 的 phase 必须是 1 或 2`);
+  if (meta.phase !== 1 && meta.phase !== 2 && meta.phase !== 3) {
+    throw new Error(`[Profile] 表单字段 ${key} 的 phase 必须是 1 / 2 / 3`);
   }
   if (meta.redact !== undefined && (!Array.isArray(meta.redact) || meta.redact.some(k => typeof k !== 'string'))) {
     throw new Error(`[Profile] 表单字段 ${key} 的 redact 必须是字符串数组`);
@@ -179,6 +182,77 @@ function cloneValue(value) {
   return value;
 }
 
+/** 统一 YAML 节点序列化选项（不自动折行，保持用户书写的条目可读） */
+function stringifyYamlNode(node) {
+  return yaml.stringify(node, { lineWidth: 0 }).replace(/\n$/, '');
+}
+
+/**
+ * 解析 `/manage` 提交的 `routing` YAML 数组文本。
+ * 只接受 YAML 序列（每项以 `-` 开头），不在这里做 DSL 语义校验；
+ * 语义校验统一交给 `validateProfileDraft`。保留文档节点以便写回时保留条目内注释。
+ * @param {string} rawText
+ * @returns {{ doc: object, node: object, values: Array<object> }}
+ */
+function parseRoutingYamlSnippet(rawText) {
+  if (typeof rawText !== 'string') {
+    throw new ProfileEditError([profileError('invalid-type', 'routing', 'routing 必须是 YAML 数组文本')]);
+  }
+  let doc;
+  try {
+    doc = yaml.parseDocument(rawText);
+  } catch (err) {
+    throw new ProfileEditError([profileError('invalid-yaml', 'routing', `routing YAML 解析失败：${err.message}`)]);
+  }
+  if (Array.isArray(doc.errors) && doc.errors.length > 0) {
+    throw new ProfileEditError([profileError('invalid-yaml', 'routing', `routing YAML 解析失败：${doc.errors[0].message}`)]);
+  }
+  if (!yaml.isSeq(doc.contents)) {
+    throw new ProfileEditError([profileError('invalid-type', 'routing', 'routing 必须是 YAML 数组（每项以 - 开头，不要写顶层 routing:）')]);
+  }
+  let values;
+  try {
+    values = doc.toJS();
+  } catch (err) {
+    throw new ProfileEditError([profileError('invalid-yaml', 'routing', `routing YAML 解析失败：${err.message}`)]);
+  }
+  if (!Array.isArray(values)) {
+    throw new ProfileEditError([profileError('invalid-type', 'routing', 'routing 必须是 YAML 数组（每项以 - 开头）')]);
+  }
+  return { doc, node: doc.contents, values };
+}
+
+/**
+ * 从 profile 原文中提取 `routing` 键对应的 YAML 片段（保留条目内注释）；
+ * 键不存在或值为 null 时返回 null（表示使用默认分流表）。
+ * @param {string} rawText
+ * @returns {string|null}
+ */
+function extractRoutingYamlText(rawText) {
+  const text = rawText === undefined || rawText === null ? '' : String(rawText);
+  if (!text.trim()) return null;
+  let doc;
+  try {
+    doc = yaml.parseDocument(text);
+  } catch {
+    return null;
+  }
+  if (Array.isArray(doc.errors) && doc.errors.length > 0) return null;
+  let node;
+  try {
+    node = doc.get('routing', true);
+  } catch {
+    return null;
+  }
+  if (node === undefined) return null;
+  if (node === null || (yaml.isScalar(node) && node.value === null)) return null;
+  try {
+    return stringifyYamlNode(node);
+  } catch {
+    return null;
+  }
+}
+
 function validateFormValue(meta, key, value, errors) {
   if (meta.kind === 'boolean') {
     if (typeof value !== 'boolean') {
@@ -251,7 +325,7 @@ function applyProfilePatch(current, patch) {
       if (SERVER_SCOPE_KEY_SET.has(key)) {
         errors.push(profileError('server-field', key, `字段 ${key} 属于服务端级字段（scope: server），禁止通过表单写入`));
       } else if (PROFILE_ALLOWED_KEY_SET.has(key)) {
-        errors.push(profileError('unmanaged-field', key, `字段 ${key} 未纳入 Phase 2 自助表单，禁止通过 patch 写入`));
+        errors.push(profileError('unmanaged-field', key, `字段 ${key} 未纳入自助表单，禁止通过 patch 写入`));
       } else {
         errors.push(profileError('unknown-field', key, `未知字段 ${key}：不在纳管表单字段清单中`));
       }
@@ -264,6 +338,17 @@ function applyProfilePatch(current, patch) {
         continue;
       }
       delete next[meta.bound];
+      continue;
+    }
+
+    if (meta.kind === 'routing-yaml') {
+      try {
+        const parsed = parseRoutingYamlSnippet(value);
+        next[meta.bound] = parsed.values;
+      } catch (err) {
+        if (err instanceof ProfileEditError) errors.push(...err.errors);
+        else errors.push(profileError('invalid-yaml', key, `routing YAML 解析失败：${err.message}`));
+      }
       continue;
     }
 
@@ -297,15 +382,35 @@ function patchProfileConfigDocument(rawText, patch) {
   const next = applyProfilePatch(current, patch);
 
   const affectedBounds = new Set();
+  const routingNodes = new Map();
   for (const [key, value] of Object.entries(patch || {})) {
     if (value === undefined) continue;
     const meta = PROFILE_FORM_FIELDS[key];
-    if (meta) affectedBounds.add(meta.bound);
+    if (!meta) continue;
+    affectedBounds.add(meta.bound);
+    if (meta.kind === 'routing-yaml' && value !== null) {
+      try {
+        routingNodes.set(meta.bound, parseRoutingYamlSnippet(value).node.clone());
+      } catch {
+        // applyProfilePatch 已对非法片段抛出统一错误；此处不会命中。
+      }
+    }
   }
 
-  // 语义无变化（如空 patch、写入值与当前一致）时不重写原文，避免无谓改格式
+  // 语义无变化（如空 patch、写入值与当前一致）时不重写原文，避免无谓改格式。
+  // routing 额外比较 YAML 片段原文，确保只改条目内注释/顺序也能落盘。
   let semanticChanged = false;
   for (const bound of affectedBounds) {
+    if (bound === 'routing' && Object.prototype.hasOwnProperty.call(patch || {}, 'routing')) {
+      const currentSnippet = extractRoutingYamlText(text);
+      const userNode = routingNodes.get('routing');
+      const nextSnippet = userNode ? stringifyYamlNode(userNode) : null;
+      if (currentSnippet !== nextSnippet) {
+        semanticChanged = true;
+        break;
+      }
+      continue;
+    }
     const hadKey = Object.prototype.hasOwnProperty.call(current, bound);
     const hasKey = Object.prototype.hasOwnProperty.call(next, bound);
     if (hadKey !== hasKey) {
@@ -335,7 +440,9 @@ function patchProfileConfigDocument(rawText, patch) {
     throw new ProfileEditError([profileError('invalid-config', 'config', '用户层配置顶层必须是对象')]);
   }
   for (const bound of affectedBounds) {
-    if (Object.prototype.hasOwnProperty.call(next, bound)) {
+    if (routingNodes.has(bound)) {
+      doc.set(bound, routingNodes.get(bound));
+    } else if (Object.prototype.hasOwnProperty.call(next, bound)) {
       doc.set(bound, next[bound]);
     } else {
       deleteDocumentKeyPreservingComments(doc, bound);
@@ -928,6 +1035,8 @@ module.exports = {
   containsRedactedPlaceholder,
   applyProfilePatch,
   patchProfileConfigDocument,
+  parseRoutingYamlSnippet,
+  extractRoutingYamlText,
   getFileSignature,
   getAuditLogPath,
   appendAuditLog

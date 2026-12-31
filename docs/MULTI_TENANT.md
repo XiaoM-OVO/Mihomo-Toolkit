@@ -1,6 +1,6 @@
 # 多租户与自助配置（设计文档）
 
-> **状态**：**Phase 1 已实施**（记录见 [history/multi-tenant-phase1.md](history/multi-tenant-phase1.md)）；**Phase 2 已实施**（记录见 [history/multi-tenant-phase2.md](history/multi-tenant-phase2.md)，`/manage` 管理面仅在 registry 存在时挂载）；Phase 3 可选。  
+> **状态**：**Phase 1 已实施**（记录见 [history/multi-tenant-phase1.md](history/multi-tenant-phase1.md)）；**Phase 2 已实施**（记录见 [history/multi-tenant-phase2.md](history/multi-tenant-phase2.md)，`/manage` 管理面仅在 registry 存在时挂载）；**Phase 3 部分实施**（`/manage` 内 `routing` YAML 文本编辑器 + 可用服务/字段/目标/示例速查，其余 Phase 3 项可选）。
 > 本文定义目标、边界与接口契约；实施记录移入 `docs/history/`。  
 > 相关契约：[service.md](service.md)、[security.md](security.md)、[CONFIGURATION.md](CONFIGURATION.md)、[ARCHITECTURE.md](ARCHITECTURE.md)。
 
@@ -41,7 +41,7 @@
 
 现有 `trust` 回答的是「远程 `?config=` 能不能写这个字段」，`scope` 回答的是「这是不是服务端级字段」。两者**独立**，不能复用：
 
-- `routing` / `groups` / `customRuleProviders` 的 `trust: 'local'`（远程配置必须剥离），但归属用户层 `scope: 'profile'`；Phase 2 表单暂不纳管（当前直接编辑 profile 文件热重载），完整分流/策略组编辑留到 Phase 3；
+- `routing` / `groups` / `customRuleProviders` 的 `trust: 'local'`（远程配置必须剥离），但归属用户层 `scope: 'profile'`；`routing` 在 Phase 3 以 YAML 数组文本纳入 `/manage`（不提供开关式预设，带服务/字段/目标/示例速查），`groups` / `customRuleProviders` 暂不纳管（直接编辑 profile 文件热重载）；
 - `include` / `servicesConfigFile` 既 `trust: 'local'` 又 `scope: 'server'`；
 - 安全默认：**未登记字段一律禁止写入用户层**（fail-closed）。
 
@@ -164,7 +164,7 @@ ctx = {
 | `POST /manage/api/login` | token 换会话 | 公开（限速） |
 | `POST /manage/api/logout` | 销毁会话 | 会话 |
 | `GET /manage/api/session` | 恢复当前会话 CSRF token 与过期时间（不返回 token 明文） | 会话（本人） |
-| `GET /manage/api/profile` | 返回纳管字段元数据（来自 field-registry，必须 `scope: profile`）+ 当前用户层配置；订阅 URL 默认打码，显式 `reveal=1` 重新读取本人完整值（`no-store`） | 会话（本人） |
+| `GET /manage/api/profile` | 返回纳管字段元数据（来自 field-registry，必须 `scope: profile`）+ 当前用户层配置 + `routingHelp` 只读速查（可用预设/服务/目标/字段/示例）；订阅 URL 默认打码，显式 `reveal=1` 重新读取本人完整值（`no-store`） | 会话（本人） |
 | `PUT /manage/api/profile` | 字段级 patch 保存；必须带 `If-Match`；校验失败 422 不落盘；成功后原子写 + 备份 + 审计 | 会话（本人） |
 | `POST /manage/api/profile/preview` | 不落盘静态校验（同保存门禁，不触网）；可选非变更读取「已保存配置」最近缓存摘要（非草稿） | 会话（本人） |
 | `GET /manage/api/profile/health` | 本人 profile 最近构建健康快照 | 会话（本人） |
@@ -187,7 +187,10 @@ ctx = {
 ### 5.4 表单范围（Phase 2）
 
 - 表单只渲染**显式纳管字段清单**中的 `scope: profile` 字段（元数据与字段声明解耦：`key → { kind, bound?, redact? }`，`doc/type/group/default` 取自 `field-registry`），不是自动铺开全部 92 个用户层字段；未纳管字段即使属于 `scope: profile` 也由 `PUT` 拒绝（400）并在 patch 中保持原样。
-- 一期：订阅清单（`subscriptions`）；二期（P2-7）：常用清洗/重命名开关。`routing` **不提供开关式预设控件**：分流规则只认 DSL「表里出现即生效、没写就没有」，布尔开关无法无损表达 `service` / `rule` / `direction` / `to` 等条目（默认表就通过 `service: ad-block` / `service: telegram` 部分启用），强加开关只会重新制造「界面显示关闭但规则仍生效」之类的心智错位；`routing` 作为未纳管字段原样保留，当前通过 profile 文件热重载编辑。`groups`、完整 `routing`、`pools`/`exemptGroups`、进程名单的图形化编辑器留到 Phase 3（`pools`/`exemptGroups` 在 Phase 2 仍可通过文件热重载编辑）。
+- 一期：订阅清单（`subscriptions`）；二期（P2-7）：常用清洗/重命名开关；三期：`routing` YAML 数组文本编辑器（`kind: 'routing-yaml'`）。
+- `routing` **不提供开关式预设控件**：分流规则只认 DSL「表里出现即生效、没写就没有」，布尔开关无法无损表达 `service` / `rule` / `direction` / `to` 等条目（默认表就通过 `service: ad-block` / `service: telegram` 部分启用），强加开关只会重新制造「界面显示关闭但规则仍生效」之类的心智错位。
+- `routing` 编辑器只写数组本身（不含顶层 `routing:`），后端用 YAML Document 解析片段并复用保存校验管线（未知字段/坏 YAML/非数组/未知预设或服务/目标不存在等按 `routing[i]` / `routing[i].field` 定位），写回时局部替换该节点并保留条目内注释和其他字段/注释/顺序；提交 `null`（页面清空文本时会自动提交 `null`）删除 `routing` 键回退默认分流表。`/manage/api/profile` 同时下发来自服务目录/预设表/当前 profile 的 `routingHelp`（预设、分类服务含 `customServices`、内置/目录/节点池目标、字段速查与可点击追加的示例，不显示 `providerOnly` 内部条目）；`routingPresets` 合成字段仍按未知字段 400 拒绝。
+- `groups`、`customRuleProviders`、`pools`/`exemptGroups`、进程名单的图形化编辑器留到后续 Phase 3（`pools`/`exemptGroups` 当前可继续直接编辑文件热重载）。
 - 复杂字段（如 `subscriptions`，后续批次同模式）用专用重复项编辑器或字段级 JSON 文本域承载，后端同一套校验。
 - 订阅 URL 默认打码；编辑数组时须经显式「显示完整链接」开关重新取得本人完整值，前端只提交 dirty 字段且不得包含打码占位符（后端发现即 400）。
 - 用户侧不提供 raw 整文件 YAML 编辑（留到 Phase 3）；管理员全局 `config.yaml` 仍走文件/SSH。
@@ -242,10 +245,10 @@ ctx = {
 
 #### 2.0 先定稿的关键决策
 
-1. **保存是 patch，不是整文件替换**：请求体只承载纳管字段，字段三态——未出现＝保持原值、出现＝覆盖、`null` / 空数组＝显式清除/删除（空数组清空列表；标量 `null` 仅对声明为可空/可重置的字段表示删键回退默认，其余类型 400/422）。保存链路固定为「读原始文件 → 白名单 patch 合并 → 对归一化副本做校验 → 写回 patch 后的原始文档（YAML Document API 局部更新，保留未纳管字段语义与注释）」，保证 `groups` / `routing` / `pools` 等未纳管字段不改动，也不会把归一化默认值灌进文件。
+1. **保存是 patch，不是整文件替换**：请求体只承载纳管字段，字段三态——未出现＝保持原值、出现＝覆盖、`null` / 空数组＝显式清除/删除（空数组清空列表；标量 `null` 仅对声明为可空/可重置的字段表示删键回退默认，其余类型 400/422）。保存链路固定为「读原始文件 → 白名单 patch 合并 → 对归一化副本做校验 → 写回 patch 后的原始文档（YAML Document API 局部更新，保留未纳管字段语义与注释）」，保证未提交的 `groups` / `routing` / `pools` 等字段不改动，也不会把归一化默认值灌进文件。
 2. **打码值不回写 + 显式 reveal**：`GET` 默认把订阅 URL 打码；需要编辑时经显式「显示完整链接」开关（本人会话、`no-store`）重新取得完整值，前端只提交 dirty 字段；后端若发现提交值含打码占位符直接 400 拒绝。这样既避免把 `https://***` 写进配置，也避免数组整组提交时把未改动条目的打码值误当真实值。
 3. **预览降级（修订）**：Phase 2 预览只做静态校验（同一保存校验管线，不触网、不落盘、不触发回源）；可选展示「当前已保存配置」的最近缓存摘要，但必须走不改变命中计数与 LRU 的非变更读取，并明确标注不是草稿构建。草稿的真实产物/激活摘要预览需要离线快照重放，留到 Phase 3——现有缓存键包含整份配置与订阅，草稿改动后必然 miss；`explain` 摘要也不进缓存。
-4. **表单分期**：一期「订阅清单」（P2-5）；二期「常用清洗/重命名开关」（P2-7）；`routing` 不提供开关式预设（与 DSL 语义冲突，已移除），`groups` / 完整 `routing` / 进程名单的图形化编辑器留到 Phase 3（届时用同一套校验入口承接 YAML 编辑）。
+4. **表单分期**：一期「订阅清单」（P2-5）；二期「常用清洗/重命名开关」（P2-7）；三期在 `/manage` 以 YAML 文本编辑器承载 `routing`（附速查与示例，同一套校验入口），不提供与 DSL 语义冲突的开关式预设；`groups` / `pools` / 进程名单的图形化编辑器留到后续 Phase 3。
 5. **静态资源外链**：`/manage` 返回 `index.html` + `/manage/static/app.js` / `app.css`，严格 CSP（`default-src 'self'`、`frame-ancestors 'none'`、`base-uri 'none'`、`form-action 'self'`、`object-src 'none'`，无内联脚本/样式）、零构建工具、零新增依赖。
 
 #### P2-1 契约与字段元数据
@@ -317,11 +320,12 @@ ctx = {
 
 验收：常用清洗/重命名开关可在 `/manage` 编辑保存并立即生效；未纳管字段（`groups`/`routing` 等）仍零改动。
 
-### Phase 3（可选，按需）
+### Phase 3（部分实施，其余可选按需）
 
+- [x] `routing` YAML 文本编辑器 + `/manage` 速查面板（预设/服务/字段/目标/示例、默认分流表、重置回退默认；局部写回保留注释与未纳管字段）；
 - 整份用户层 YAML 编辑 + diff 视图（复用 Phase 2 的校验/写入入口）；
 - 草稿产物预览 / 激活摘要（ingestion 离线快照重放，不强制回源）；
-- `groups` / 完整 `routing` / `pools` / `exemptGroups` / 进程名单的图形化编辑器；
+- `groups` / `pools` / `exemptGroups` / 进程名单的图形化编辑器；
 - 版本历史 / 一键回滚 UI；
 - 运维告警/指标按 profile 维度扩展（衔接 ROADMAP 其它候选）。
 
@@ -330,7 +334,7 @@ ctx = {
 ## 9. 已确认决策（实施依据）
 
 1. `PROFILES_DIR` 默认 `./data`；registry 与 profile 配置均允许直接手改并热重载（按文件变化重新加载）。
-2. Phase 2 表单分批交付：一期「订阅清单」（P2-5），二期「常用清洗/重命名开关」（P2-7）；表单只渲染显式纳管字段清单，未纳管字段即使 `scope: profile` 也不接受写入；`routing` 不提供开关式预设，`groups` / 完整 `routing` / 进程名单的图形化编辑留到 Phase 3。
+2. 表单分批交付：一期「订阅清单」（P2-5），二期「常用清洗/重命名开关」（P2-7），三期「`routing` YAML 数组文本 + 速查提示」；表单只渲染显式纳管字段清单，未纳管字段即使 `scope: profile` 也不接受写入；`routing` 不提供开关式预设，`groups` / `pools` / 进程名单的图形化编辑留到后续 Phase 3。
 3. 每 profile 并发默认 `2`、缓存上限 `16` 条；Phase 2 预览仅静态校验、不构建（不计并发配额），未来若引入真实预览构建再按并发配额计入。
 4. 用户层允许编辑 `pools` / `exemptGroups`（Phase 2 表单暂不纳管，可继续经文件热重载编辑）。
 5. `/manage` 仅在 registry 存在时挂载（等价于默认关闭）；不提供管理员 Web 后台，全局配置由管理员 CLI / 文件维护。

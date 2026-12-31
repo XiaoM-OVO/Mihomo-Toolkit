@@ -377,6 +377,125 @@ button:focus-visible,
   margin-top: 6px;
 }
 
+.code-input {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Cascadia Mono", monospace;
+  font-size: 0.9rem;
+  line-height: 1.5;
+  tab-size: 2;
+  resize: vertical;
+}
+
+.help-panel {
+  margin-top: 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-alt);
+  padding: 10px 12px;
+}
+
+.help-panel summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.help-panel[open] summary {
+  margin-bottom: 8px;
+}
+
+.help-notes {
+  margin: 0;
+  padding-left: 20px;
+  font-size: 0.9rem;
+}
+
+.help-section {
+  margin-top: 10px;
+}
+
+.help-section h3 {
+  margin: 0 0 4px;
+  font-size: 0.95rem;
+}
+
+.help-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.token-btn {
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  padding: 3px 10px;
+  font: inherit;
+  font-size: 0.84rem;
+  cursor: pointer;
+  text-align: left;
+}
+
+.token-btn:hover:not(:disabled) {
+  border-color: var(--primary);
+}
+
+.token-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.token-btn code,
+.example-card code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Cascadia Mono", monospace;
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.token-tag {
+  display: inline-block;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  padding: 2px 8px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Cascadia Mono", monospace;
+  font-size: 0.82rem;
+}
+
+.code-block {
+  margin: 4px 0;
+  padding: 8px 10px;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Cascadia Mono", monospace;
+  font-size: 0.85rem;
+  line-height: 1.45;
+  white-space: pre;
+}
+
+.example-card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  padding: 8px 10px;
+}
+
+.example-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.9rem;
+}
+
+.example-card p {
+  margin: 4px 0 0;
+  font-size: 0.85rem;
+}
+
 @media (max-width: 600px) {
   .page {
     padding: 16px 10px 48px;

@@ -16,6 +16,7 @@
     revealed: false,
     baseManaged: {},
     model: {},
+    routingHelp: null,
     busy: false,
     activeTab: 'basic'
   };
@@ -42,6 +43,11 @@
     subscriptionsHint: qs('subscriptions-hint'),
     subscriptionsList: qs('subscriptions-list'),
     addSubscription: qs('add-subscription'),
+    routingYaml: qs('routing-yaml'),
+    routingHint: qs('routing-hint'),
+    routingDefault: qs('routing-default'),
+    routingReset: qs('routing-reset'),
+    routingHelpContent: qs('routing-help-content'),
     advancedFields: qs('advanced-fields'),
     healthContent: qs('health-content'),
     refreshHealth: qs('refresh-health'),
@@ -236,6 +242,9 @@
     if (field.kind === 'subscription-list') {
       return Array.isArray(raw) ? cloneData(raw) : [];
     }
+    if (field.kind === 'routing-yaml') {
+      return typeof raw === 'string' ? raw : null;
+    }
     return raw === undefined ? null : cloneData(raw);
   }
 
@@ -245,6 +254,7 @@
     state.etag = typeof data.etag === 'string' ? data.etag : '';
     state.profile = data.profile && typeof data.profile === 'object' ? data.profile : null;
     state.revealed = data.revealed === true;
+    state.routingHelp = data.routingHelp && typeof data.routingHelp === 'object' ? data.routingHelp : null;
 
     const managed = data.managed && typeof data.managed === 'object' ? data.managed : {};
     state.baseManaged = {};
@@ -312,6 +322,8 @@
       const key = resetBtn.getAttribute('data-reset-field');
       resetBtn.disabled = state.busy || state.model[key] === null;
     }
+    if (dom.routingReset) dom.routingReset.disabled = state.busy || state.model.routing === null;
+    if (dom.routingDefault) dom.routingDefault.disabled = state.busy || !state.routingHelp;
   }
 
   function setBusy(busy) {
@@ -321,6 +333,9 @@
     dom.reloadBtn.disabled = busy;
     dom.addSubscription.disabled = busy || !subscriptionListEditable();
     dom.logoutBtn.disabled = busy;
+    if (dom.routingYaml) dom.routingYaml.disabled = busy;
+    if (dom.routingReset) dom.routingReset.disabled = busy || state.model.routing === null;
+    if (dom.routingDefault) dom.routingDefault.disabled = busy || !state.routingHelp;
   }
 
   // ─── 渲染：订阅源 ─────────────────────────────────────────────────────────
@@ -456,11 +471,169 @@
     });
   }
 
+  // ─── 渲染：分流 DSL 编辑器与参考说明 ──────────────────────────────────────
+
+  function updateRoutingHint(raw) {
+    if (raw === null || raw === undefined) {
+      dom.routingHint.textContent = '当前使用默认分流表（profile 中未写入 routing 键）。留空保存会保持默认；可点击「填入默认分流表」后在此基础上修改。';
+    } else {
+      dom.routingHint.textContent = '当前正在编辑 profile 中的 routing 表。留空并保存会删除 routing 键、回退默认分流表；非空内容保存后立即生效。';
+    }
+  }
+
+  function renderRoutingEditor() {
+    const raw = state.model.routing;
+    const text = raw === null || raw === undefined ? '' : String(raw);
+    if (dom.routingYaml.value !== text) dom.routingYaml.value = text;
+    dom.routingYaml.disabled = state.busy;
+    dom.routingReset.disabled = state.busy || raw === null;
+    dom.routingDefault.disabled = state.busy || !state.routingHelp;
+    updateRoutingHint(raw);
+  }
+
+  function buildTokenTags(list) {
+    const row = el('div', { className: 'help-row' });
+    for (const item of list) {
+      row.appendChild(el('span', { className: 'token-tag', text: item }));
+    }
+    return row;
+  }
+
+  function buildRoutingHelpSection(title, children) {
+    return el('div', { className: 'help-section' }, [
+      el('h3', { text: title }),
+      ...(Array.isArray(children) ? children : [children])
+    ]);
+  }
+
+  function renderRoutingHelp() {
+    clearNode(dom.routingHelpContent);
+    const help = state.routingHelp;
+    if (!help) {
+      dom.routingHelpContent.appendChild(el('p', { className: 'muted', text: '暂无可用的分流写法说明。' }));
+      return;
+    }
+
+    const notes = Array.isArray(help.notes) ? help.notes : [];
+    if (notes.length > 0) {
+      const list = el('ul', { className: 'help-notes' });
+      for (const note of notes) list.appendChild(el('li', { text: String(note) }));
+      dom.routingHelpContent.appendChild(list);
+    }
+
+    const entryFields = Array.isArray(help.entryFields) ? help.entryFields : [];
+    if (entryFields.length > 0) {
+      const list = el('ul', { className: 'help-notes' });
+      for (const field of entryFields) {
+        const item = el('li', {}, [
+          el('code', { text: String(field.syntax || field.key || '') }),
+          `：${String(field.description || '')}`
+        ]);
+        list.appendChild(item);
+      }
+      dom.routingHelpContent.appendChild(buildRoutingHelpSection('字段速查', list));
+    }
+
+    const examples = Array.isArray(help.examples) ? help.examples : [];
+    if (examples.length > 0) {
+      const cards = examples.map((example) => el('div', { className: 'example-card' }, [
+        el('div', { className: 'example-head' }, [
+          el('span', { text: String(example.title || '示例') }),
+          el('button', {
+            className: 'btn btn-small',
+            type: 'button',
+            dataset: { snippet: String(example.yaml || '') },
+            disabled: state.busy,
+            text: '追加此示例'
+          })
+        ]),
+        el('pre', { className: 'code-block', text: String(example.yaml || '') })
+      ]));
+      const list = el('div', { className: 'stack' });
+      for (const card of cards) list.appendChild(card);
+      dom.routingHelpContent.appendChild(buildRoutingHelpSection('常见写法示例', list));
+    }
+
+    const presets = Array.isArray(help.presets) ? help.presets : [];
+    if (presets.length > 0) {
+      const row = el('div', { className: 'help-row' });
+      for (const preset of presets) {
+        row.appendChild(el('button', {
+          className: 'token-btn',
+          type: 'button',
+          dataset: { snippet: `- preset: ${preset.key}` },
+          disabled: state.busy,
+          title: `追加 - preset: ${preset.key}`
+        }, [
+          `${preset.label || preset.key} `,
+          el('code', { text: String(preset.key) })
+        ]));
+      }
+      dom.routingHelpContent.appendChild(buildRoutingHelpSection('可用预设（preset）', row));
+    }
+
+    const serviceGroups = Array.isArray(help.serviceGroups) ? help.serviceGroups : [];
+    if (serviceGroups.length > 0) {
+      const blocks = [];
+      for (const group of serviceGroups) {
+        const services = Array.isArray(group.services) ? group.services : [];
+        if (services.length === 0) continue;
+        const row = el('div', { className: 'help-row' });
+        for (const service of services) {
+          row.appendChild(el('button', {
+            className: 'token-btn',
+            type: 'button',
+            dataset: { snippet: `- service: ${service.key}` },
+            disabled: state.busy,
+            title: `追加 - service: ${service.key}`
+          }, [
+            `${service.name || service.key} `,
+            el('code', { text: String(service.key) })
+          ]));
+        }
+        blocks.push(el('p', { className: 'muted', text: String(group.label || group.key) }));
+        blocks.push(row);
+      }
+      dom.routingHelpContent.appendChild(buildRoutingHelpSection('可用服务（service）', blocks));
+    }
+
+    const targetBlocks = [];
+    const builtinTargets = Array.isArray(help.builtinTargets) ? help.builtinTargets : [];
+    if (builtinTargets.length > 0) {
+      targetBlocks.push(el('p', { className: 'muted', text: '内置目标：' }));
+      targetBlocks.push(buildTokenTags(builtinTargets));
+    }
+    const currentGroups = Array.isArray(help.currentGroups) ? help.currentGroups : [];
+    if (currentGroups.length > 0) {
+      targetBlocks.push(el('p', { className: 'muted', text: '当前 profile 声明的策略组：' }));
+      targetBlocks.push(buildTokenTags(currentGroups));
+    }
+    const directoryGroups = Array.isArray(help.directoryGroups) ? help.directoryGroups : [];
+    if (directoryGroups.length > 0) {
+      targetBlocks.push(el('p', { className: 'muted', text: '目录组 ref 键（可直接写 ref 或组名）：' }));
+      targetBlocks.push(buildTokenTags(directoryGroups.map((item) => (
+        item && item.ref && item.name && item.name !== item.ref
+          ? `${item.ref}（${item.name}）`
+          : String((item && item.ref) || (item && item.name) || '')
+      ))));
+    }
+    const pools = Array.isArray(help.pools) ? help.pools : [];
+    if (pools.length > 0) {
+      targetBlocks.push(el('p', { className: 'muted', text: '节点池目标：' }));
+      targetBlocks.push(buildTokenTags(pools));
+    }
+    if (targetBlocks.length > 0) {
+      dom.routingHelpContent.appendChild(buildRoutingHelpSection('可用目标（to）', targetBlocks));
+    }
+  }
+
   // ─── 渲染：高级清洗字段 ───────────────────────────────────────────────────
 
   function renderAdvanced() {
     clearNode(dom.advancedFields);
-    const scalarFields = state.fields.filter((field) => field.kind !== 'subscription-list');
+    const scalarFields = state.fields.filter((field) => (
+      field.kind !== 'subscription-list' && field.kind !== 'routing-yaml'
+    ));
     if (scalarFields.length === 0) {
       dom.advancedFields.appendChild(el('p', { className: 'muted', text: '没有可编辑的高级选项。' }));
       return;
@@ -541,6 +714,8 @@
   function renderAll() {
     renderProfileHeader();
     renderSubscriptions();
+    renderRoutingEditor();
+    renderRoutingHelp();
     renderAdvanced();
     updateDirtyIndicator();
     setBusy(state.busy);
@@ -825,6 +1000,50 @@
     updateDirtyIndicator();
   }
 
+  function handleRoutingInput(event) {
+    if (state.busy) return;
+    const target = event.target;
+    if (!target) return;
+    const value = String(target.value);
+    state.model.routing = value.trim() === '' ? null : value;
+    updateRoutingHint(state.model.routing);
+    updateDirtyIndicator();
+  }
+
+  function handleRoutingReset() {
+    if (state.busy) return;
+    state.model.routing = null;
+    renderRoutingEditor();
+    updateDirtyIndicator();
+  }
+
+  function handleRoutingDefaultFill() {
+    if (state.busy) return;
+    const help = state.routingHelp;
+    if (!help || typeof help.defaultYaml !== 'string') return;
+    state.model.routing = help.defaultYaml;
+    renderRoutingEditor();
+    updateDirtyIndicator();
+  }
+
+  function appendRoutingSnippet(snippet) {
+    if (state.busy || typeof snippet !== 'string' || !snippet.trim()) return;
+    const current = typeof state.model.routing === 'string' ? state.model.routing : '';
+    const trimmed = current.replace(/\s+$/, '');
+    state.model.routing = `${trimmed ? `${trimmed}\n` : ''}${snippet}\n`;
+    renderRoutingEditor();
+    updateDirtyIndicator();
+    dom.routingYaml.focus();
+  }
+
+  function handleRoutingHelpClick(event) {
+    const target = event.target;
+    if (!target || typeof target.closest !== 'function') return;
+    const button = target.closest('button[data-snippet]');
+    if (!button) return;
+    appendRoutingSnippet(button.getAttribute('data-snippet') || '');
+  }
+
   async function handlePreview() {
     if (state.busy) return;
     const patch = buildPatch();
@@ -892,6 +1111,10 @@
   dom.advancedFields.addEventListener('change', handleAdvancedInput);
   dom.advancedFields.addEventListener('input', handleAdvancedInput);
   dom.advancedFields.addEventListener('click', handleAdvancedClick);
+  dom.routingYaml.addEventListener('input', handleRoutingInput);
+  dom.routingReset.addEventListener('click', handleRoutingReset);
+  dom.routingDefault.addEventListener('click', handleRoutingDefaultFill);
+  dom.routingHelpContent.addEventListener('click', handleRoutingHelpClick);
   dom.reloadBtn.addEventListener('click', handleReload);
   dom.previewBtn.addEventListener('click', handlePreview);
   dom.saveBtn.addEventListener('click', handleSave);

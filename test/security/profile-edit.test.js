@@ -51,20 +51,22 @@ describe('【Security】Phase 2 自助表单契约与 patch (P2-1)', () => {
         assert.ok(profile.has(meta.bound), `${key} 绑定的 ${meta.bound} 必须是 scope: profile`);
         assert.ok(!server.has(meta.bound), `${key} 不得绑定 server 字段`);
         assert.ok(registryKeys.has(meta.bound), `${key} 绑定的 ${meta.bound} 必须在 field-registry 中`);
-        assert.ok(meta.phase === 1 || meta.phase === 2);
+        assert.ok(meta.phase === 1 || meta.phase === 2 || meta.phase === 3);
         assert.equal(meta.bound, key, `真实字段 ${key} 的 bound 必须指向自身`);
       }
     });
 
-    it('一期纳管订阅，二期包含常用清洗/重命名开关；不提供 routing 开关式控件', () => {
+    it('一期纳管订阅，二期清洗开关，三期以 routing-yaml 纳管 routing（无开关式合成字段）', () => {
       const phase1 = Object.entries(PROFILE_FORM_FIELDS).filter(([, m]) => m.phase === 1).map(([k]) => k);
       assert.deepEqual(phase1.sort(), ['subscriptions']);
       for (const key of ['enableDedupe', 'enableNodeSort', 'removeInfoNodes', 'enableNodeRename', 'renameTemplate']) {
         assert.equal(PROFILE_FORM_FIELDS[key]?.phase, 2, `${key} 应纳入二期清单`);
       }
       assert.deepEqual(PROFILE_FORM_FIELDS.subscriptions.redact, ['url', 'uri']);
+      assert.equal(PROFILE_FORM_FIELDS.routing?.phase, 3);
+      assert.equal(PROFILE_FORM_FIELDS.routing?.kind, 'routing-yaml');
+      assert.equal(PROFILE_FORM_FIELDS.routing?.resettable, true);
       assert.equal(Object.prototype.hasOwnProperty.call(PROFILE_FORM_FIELDS, 'routingPresets'), false);
-      assert.equal(Object.prototype.hasOwnProperty.call(PROFILE_FORM_FIELDS, 'routing'), false);
     });
 
     it('错误契约与 payload 形状固定', () => {
@@ -124,14 +126,12 @@ describe('【Security】Phase 2 自助表单契约与 patch (P2-1)', () => {
       const errors = captureProfileEditError(() => applyProfilePatch({}, {
         include: ['fragment.yaml'],
         groups: [{ ref: 'ai' }],
-        routing: [{ preset: 'ai' }],
         maxConcurrentBuilds: 8,
         notAField: true
       }));
       assert.equal(findError(errors, 'server-field')?.path, 'include');
       assert.equal(errors.filter(e => e.code === 'server-field').length, 2);
       assert.equal(findError(errors, 'unmanaged-field')?.path, 'groups');
-      assert.ok(errors.some(e => e.code === 'unmanaged-field' && e.path === 'routing'));
       assert.equal(findError(errors, 'unknown-field')?.path, 'notAField');
 
       const presetErrors = captureProfileEditError(() => applyProfilePatch({}, {
@@ -139,6 +139,28 @@ describe('【Security】Phase 2 自助表单契约与 patch (P2-1)', () => {
       }));
       assert.equal(presetErrors[0].code, 'unknown-field');
       assert.equal(presetErrors[0].path, 'routingPresets');
+    });
+
+    it('routing 以 YAML 数组文本写入；非法 YAML / 非数组拒绝，null 删除键', () => {
+      const next = applyProfilePatch({ routing: [{ preset: 'ai' }] }, {
+        routing: '# 注释\n- service: netflix # 行尾\n- preset: final\n'
+      });
+      assert.deepEqual(next.routing, [{ service: 'netflix' }, { preset: 'final' }]);
+
+      const nulled = applyProfilePatch({ routing: [{ preset: 'ai' }] }, { routing: null });
+      assert.equal(Object.prototype.hasOwnProperty.call(nulled, 'routing'), false);
+
+      const typeErrors = captureProfileEditError(() => applyProfilePatch({}, { routing: 123 }));
+      assert.equal(typeErrors[0].code, 'invalid-type');
+      assert.equal(typeErrors[0].path, 'routing');
+
+      const nonArrayErrors = captureProfileEditError(() => applyProfilePatch({}, { routing: 'preset: ai' }));
+      assert.equal(nonArrayErrors[0].code, 'invalid-type');
+      assert.equal(nonArrayErrors[0].path, 'routing');
+
+      const yamlErrors = captureProfileEditError(() => applyProfilePatch({}, { routing: '- preset: [unclosed' }));
+      assert.equal(yamlErrors[0].code, 'invalid-yaml');
+      assert.equal(yamlErrors[0].path, 'routing');
     });
 
     it('类型错误、非稳健 patch 入参被拒绝', () => {
@@ -199,6 +221,40 @@ describe('【Security】Phase 2 自助表单契约与 patch (P2-1)', () => {
       const reparsed = yaml.parse(text);
       assert.deepEqual(reparsed.groups, [{ ref: 'ai' }]);
       assert.deepEqual(reparsed.pools, ['HK']);
+    });
+
+    it('routing 局部替换保留条目注释、其他字段/注释/顺序，且未改原文时不重写', () => {
+      const raw = [
+        '# 头注释',
+        'subscriptions: []',
+        '# routing 前注释',
+        'routing:',
+        '  # 旧条目注释',
+        '  - preset: ai # 行尾',
+        'groups:',
+        '  - name: 自定义组'
+      ].join('\n') + '\n';
+      const nextYaml = '# 新注释\n- service: netflix # 保留\n- preset: final\n';
+      const patched = patchProfileConfigDocument(raw, { routing: nextYaml });
+      assert.match(patched.text, /# 头注释/);
+      assert.match(patched.text, /# routing 前注释/);
+      assert.match(patched.text, /# 新注释/);
+      assert.match(patched.text, /# 保留/);
+      assert.match(patched.text, /groups:\s*\n\s*- name: 自定义组/);
+      assert.doesNotMatch(patched.text, /旧条目注释/);
+      assert.deepEqual(patched.config.routing, [{ service: 'netflix' }, { preset: 'final' }]);
+
+      // 仅改条目注释也应落盘（而不是被语义相等短路）
+      const commentOnly = patchProfileConfigDocument(
+        'routing:\n  - preset: final\n',
+        { routing: '# 注释\n- preset: final\n' }
+      );
+      assert.match(commentOnly.text, /# 注释/);
+
+      // 完全相同的片段不重写原文格式
+      const identical = 'routing:\n  - preset: final\n';
+      const noop = patchProfileConfigDocument(identical, { routing: '- preset: final\n' });
+      assert.equal(noop.text, identical);
     });
 
     it('null 删除键、空文档可写入；坏 YAML / 含 server 字段原文拒绝', () => {
