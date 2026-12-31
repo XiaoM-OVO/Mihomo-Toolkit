@@ -102,7 +102,7 @@ profiles:
 
 ---
 
-## 4. 运行时模型（`src/targets/server.js` 改造）
+## 4. 运行时模型（`src/targets/server/` 改造）
 
 当前 `ctx` 里 `configState` / `buildHealth` / `lastRefreshTimes` / `activeBuilds` 都是**单例**，多租户需要拆成「共享运行态 + 每 profile 运行态」：
 

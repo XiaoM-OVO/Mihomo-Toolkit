@@ -29,7 +29,7 @@ Mihomo-Toolkit 是一个面向 Mihomo (Clash.Meta) 的代理节点清洗、重�
 ┌────────────────────────────────────────────────────────┐
 │ 1. Targets (宿主入口层)                                │
 │    • CLI (src/targets/cli.js)                          │
-│    • HTTP Server (src/targets/server.js)               │
+│    • HTTP Server (src/targets/server/)                 │
 │    • /manage 自助管理面 (src/targets/manage/)          │
 └───────────────────────────┬────────────────────────────┘
                             │ 驱动调用
@@ -120,11 +120,31 @@ src/
 │   │   ├── index.html            # 登录页与基础设置 / 高级清洗 / 运行状态三页签外壳
 │   │   ├── app.js                # 原生 DOM 表单逻辑：订阅清单、routing DSL 编辑与速查、清洗开关、dirty patch 与预览
 │   │   └── app.css               # 响应式样式表
-│   └── server.js                 # 常驻 HTTP 订阅服务 (/sub, /healthz, /manage 挂载, 多租户运行时隔离)
+│   ├── server.js                 # 兼容入口：转发至 server/index.js，保持原 require / 直接执行路径
+│   └── server/                   # 常驻 HTTP 订阅服务（按职责拆分，统一入口 index.js）
+│       ├── index.js              # 服务启动、上下文装配与公共导出
+│       ├── http-utils.js         # 响应头编码、缓存状态映射、客户端 IP / Host 白名单工具
+│       ├── profile-runtime.js    # profile 运行态、registry 热重载与 token 索引
+│       ├── config-state.js       # 根配置 / profile 配置热重载与日志器创建
+│       ├── request-guards.js     # 请求脱敏、并发熔断、token 鉴权与参数收窄
+│       ├── refresh.js            # 构建健康快照与后台防重叠刷新
+│       ├── request-inputs.js     # 远程配置 / 参数订阅 / UA 变体 / Host / 刷新 / 输出模式解析
+│       ├── build-delivery.js     # Profile 构建执行与交付响应组装
+│       ├── health.js             # /healthz 与多租户健康聚合
+│       ├── subscription-handler.js # /sub 订阅请求主流程
+│       ├── request-handler.js    # HTTP 路径路由分发
+│       └── lifecycle.js          # 平滑退出、信号处理与后台任务调度
 │
 ├── 2. pipeline/                  # 🚀 Layer 2: 交付流水线编排调度层 (与交付形态 1:1 映射)
 │   ├── engine.js                 # 全流程总调度引擎 (生命周期早退与 Checkpoint 截断)
-│   ├── ingestion.js              # 订阅并发拉取与安全网关 (净化/资产闭包/Stale回退)
+│   ├── ingestion.js              # 兼容入口：转发至 ingestion/index.js
+│   ├── ingestion/                # 订阅并发拉取与安全网关（按职责拆分，统一入口 index.js）
+│   │   ├── index.js              # processSubscriptionSources 总编排与公共导出
+│   │   ├── validation.js         # 订阅响应有效性校验
+│   │   ├── security-gate.js      # 控制面审计与 DNS 资产闭包
+│   │   ├── source-fetch.js       # 单订阅源拉取、L1 快照与容灾退避
+│   │   ├── source-processing.js  # 单订阅源成功 / 失败路径处理
+│   │   └── source-summary.js     # 来源映射、基线变化、健康度推导与汇总树
 │   ├── resilience.js             # 常驻/一次性弹性上下文：退避、L1 快照与容灾决策的状态隔离
 │   ├── direct-node.js            # 骨架直连兜底节点声明与生成器
 │   ├── nodes.js                  # 纯净节点清洗流水线 (去重/打标/重命名)
@@ -267,7 +287,7 @@ src/
                    (配额检查、缓存匹配、并发单飞)
                                  │
                                  ▼
-                    src/pipeline/ingestion.js
+                    src/pipeline/ingestion/
             (订阅并发拉取、协议解析、控制面字段安全剥离)
                                  │
                                  ▼
@@ -340,7 +360,7 @@ src/
   严格剥离订阅自带的特权控制键（如 `external-controller`、`secret`、`allow-lan`、`tun` 等），防止订阅接管本地运行环境。
 - **远程配置降级 (`remote-config.js`)**：
   服务端接收到 `?config=<URL>` 时，基于 `field-registry.js` 中的 `trust: 'any'` 白名单进行收敛过滤，剥离本地读写字段（`include`、`output`）及特权 DNS 控制面字段；内联订阅内容（`subscriptions[].uri`）只放行解析器注册表中真实存在的节点协议 scheme，图标类字段只放行 `https` 公网地址（图标由**客户端**加载，指向内网即客户端侧探测通道）。
-- **节点资产闭包 (`pipeline/ingestion.js`)**：
+- **节点资产闭包 (`pipeline/ingestion/`)**：
   订阅自带的 `hosts` / `nameserver-policy` / `fake-ip-filter` 只继承「指向自身节点域名」的条目，且只允许向下（子域）与比 TLD 更窄的向上通配（`+.example.com`）；单 label 泛域名（`+.com`）在任何路径上都会被拒绝。
 - **节点解析器归属决议**：各订阅的 `proxy-server-nameserver` 先登记为「节点域名 → 该订阅专属解析器」候选（订阅身份用 URL SHA256 短哈希，不用显示 tag），全部收集完成后再做一次全局决议；同域名同解析器集合去重合并，只要出现不同集合就整体退出映射、回退默认 DNS，不做 union、不按遍历顺序择一，输出域名排序保证订阅顺序无关。同源、同解析器集合、且后缀下无冲突域名的多个节点域名会折叠为一条 `.suffix` 通配键（覆盖任意层级子域、不含裸域），优先取最具体的后缀；跨订阅、后缀下存在冲突域名、仅单域名、或后缀属于多租户公共托管域（`github.io` / `workers.dev` 等，见 data 层 `MULTI_TENANT_SUFFIXES`）时保留逐域名精确键——折叠落在平台级后缀上会把同平台未申报解析器的其他租户节点域名一并捕获给本订阅的解析器。
 - **节点域名映射的原生实现 (`strategy/dns.js`)**：映射结果写入内核原生 `dns.proxy-server-nameserver-policy`（v1.19.21 起），`respect-rules` 保持 `true`，通用 `proxy-server-nameserver` 保持出厂纯 IP 默认值（满足 v1.19.13 起的非空硬校验），因此不同订阅的解析器不会互相解析对方的节点域名。节点域名由内核直连解析，不依赖代理规则，无需 `#RULES` 之类的出口标记；`system` / `dhcp://` 等特殊条目只影响各自解析链，不再阻断映射。
